@@ -145,7 +145,8 @@ vise.gameui.game_atlas() -> atlas | nil, reason
 `vise.gameui.texture_set(key)` asks the game to load one of its own texture dictionaries (a set of
 pictures, named by its 64-bit hash) so a script can draw from it with `_DRAW_SCRIPT_SPRITE_WITH_UV`
 (the set's key, `vise.joaat(<texture name>)`, UV 0-1). The UI kit uses it for the game's menu
-pictures.
+pictures. The key of one of the game's [single UI pictures](#single-ui-pictures), which another native
+draws, is loaded and held the same way; "set" below means either.
 
 ```lua
 vise.gameui.texture_set(key) -> true | false | nil, reason
@@ -156,15 +157,18 @@ vise.gameui.texture_set_release(key) -> true | false, reason
   game loads it: call again on a later tick (each call is cheap).
 - VISE holds a set it asked for until `texture_set_release`, and gives back every hold when it
   unloads. A set the game had loaded already is not held: release then answers `false, "not_found"`.
-- At most 32 sets are held at once (`nil, "out_of_memory"` past that).
+- At most 32 sets are held at once. Past that, and when the game has no room for another single
+  picture, `texture_set` answers `nil, "out_of_memory"`: nothing is held, and a later call tries again.
 - A key that is not a non-zero 64-bit key (zero, negative, past 64 bits, text after the number)
   gets `nil` (`texture_set`) or `false` (`texture_set_release`) and the reason
   `"key must be a non-zero 64-bit key (number or 0x string)"`; nothing is asked of the game.
 - `texture_set` answers `nil, reason` with these reasons: `"not_found"`: no set by that key.
+  `"out_of_memory"`: see above.
   `"invalid_arg"`: a picture VISE added (`picture_load`, the kit atlas). `"unavailable"`: called off
   the game thread, or VISE is unloading. `"not_supported"`: this game build's loader did not match
-  what VISE checks for. `"internal"`: a call into the game faulted; texture sets stay off until the
-  game restarts.
+  what VISE checks for (when only its single-picture part did not, dictionaries still load and every
+  other key gets this answer). `"internal"`: a call into the game failed; texture sets stay off until
+  the game restarts.
 - `texture_set_release` answers `false, reason`: `"not_found"`: this script holds no set by that key
   (a picture VISE added included). `"unavailable"`: called off the game thread. `"internal"`: the
   game call faulted, or was not made (the hold stays and is given back when VISE unloads).
@@ -172,3 +176,32 @@ vise.gameui.texture_set_release(key) -> true | false, reason
   A rejected initialization drops its own references. A release refused as `"unavailable"`
   can be retried on the next game tick. After the host replaces its GameUI bridge,
   request the set again before drawing with it.
+
+### Single UI pictures
+
+Much of the game's UI art (area lettering, photos, phone wallpapers, icons) is in no dictionary: it
+lies as single pictures in the texture packs in `data/ttdb/ui`. A picture's key is the low 64 bits of
+MurmurHash3 x64-128 of its lower-case name, which `vise.mm3_64(name)` gives. Draw it with
+`GRAPHICS::_DRAW_SPRITE_WITH_UV`, the key as both the picture and its group:
+
+```lua
+local KEY = vise.mm3_64("phone_home_background_01")
+local SIG = "u64,u64,f32,f32,f32,f32,f32,i32,i32,i32,i32,f32,f32,f32,f32->"
+
+vise.on_tick(function()
+    if vise.gameui.texture_set(KEY) then
+        -- picture, group, centre x/y, width, height, heading, r, g, b, a, u1, v1, u2, v2
+        vise.native.call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SIG, KEY, KEY,
+            0.5, 0.5, 0.15, 0.53, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    end
+end)
+```
+
+- The game loads these pictures in groups named by a hash over their keys; a group of one goes by its
+  picture's key. `_DRAW_SPRITE_WITH_UV` draws nothing until the group is loaded.
+- The game counts the references to a group, so a hold VISE gives back leaves a script's own alone. It
+  has room for 100 groups, its own scripts' included: release the pictures you no longer draw.
+- A key that names both a dictionary and a single picture is the dictionary's.
+- VISE up to 0.7.1 knows dictionaries only and answers `nil, "not_found"` for a single picture's key.
+- VISE takes the group itself because the native for it, `TXD::_REQUEST_TEXTURE_DICTS_ASYNC`, also
+  wants a result type number of the script program that calls it, which a Luau script cannot know.

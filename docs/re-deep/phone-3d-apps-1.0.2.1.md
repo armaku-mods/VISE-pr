@@ -143,6 +143,23 @@ flags and supplies the readiness and size contracts for images up to 512 by
 512. The constructor establishes initial pixel upload. A recurring update
 still needs a resource-specific upload and synchronization path.
 
+### Single pictures of the UI texture packs
+
+The pictures in `data/ttdb/ui/*.ttpf` belong to no dictionary. Static findings:
+
+| Executable location | Verified operation |
+| --- | --- |
+| `0x04F66960` | Looks a 64-bit key up in the texture packs; null when none has it. The stock resolver `0x04037A10` and `TXD::_DOES_TEXTURE_DICT_EXIST` call it. |
+| `0x044F14C0` | `TXD::_REQUEST_TEXTURE_DICTS_ASYNC`: looks up every key of a script array (count `+0x08`, element size `+0x10`, first key `+0x28`), builds a script resource of type 7 (constructor `0x029E8E30`, vtable `0x063098D0`), hands it to the script's list and returns an async result of the type in argument 3. |
+| `0x044F9770` | Group id for an array of keys. The group's name is a hash over the sorted keys, for one key the key itself. Adds one reference in the table at `0x09E24908`; a new group takes one of 100 ids, `-1` when none is free. The resource keeps the id at `+0x10`. |
+| `0x029E8E20` → `0x044FA790` | Resource slot 5: gives the reference back by group id. The group goes with its last reference. |
+| `0x044F1730` | Whether the group with this name is loaded (`TXD::_HAS_TEXTURE_DICT_LOADED`). |
+| `0x03C345D0` | `GRAPHICS::_DRAW_SPRITE_WITH_UV`(picture key, group name, ...): returns without drawing while the group is not loaded. |
+
+| Date | Checked in game | How |
+| --- | --- | --- |
+| 2026-12-17 | Single pictures held through `0x029E8E30` by VISE: a phone wallpaper 512x1024, area lettering 512x128, photos 512x256, a map 1024x1024; 32 held at once | Drawn by a script with `_DRAW_SPRITE_WITH_UV` and seen on the screen and on the phone's render target; each reported loaded 0.02 to 0.03 s after the request and given back through `0x029E8E20`. The wallpaper stayed loaded and drawn through a save load. |
+
 ## Path B — the phone's render target
 
 `000182_214c9fc2a86332b5.#mt` defines `MV_Phone` with predicate `Cellphone`.

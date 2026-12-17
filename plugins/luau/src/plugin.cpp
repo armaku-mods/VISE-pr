@@ -9263,8 +9263,9 @@ int Script::gameui_picture_bind(lua_State* vm)
 }
 
 // vise.gameui.texture_set(key) -> true (loaded), false (loading), or nil and
-// why. Asks the game to load one of its texture sets and holds it until
-// texture_set_release(key); a set the game has loaded already is not held.
+// why. Asks the game to load one of its texture sets, or one single UI picture,
+// and holds it until texture_set_release(key); one the game has loaded already
+// is not held.
 int Script::gameui_texture_set(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);

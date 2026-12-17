@@ -164,6 +164,26 @@ constexpr uint32_t txd_resource_vtable_rva = 0x06309860u;
 constexpr uint32_t txd_resource_release_rva = 0x029E8D70u; // vtable +0x28: (object)
 constexpr uint32_t txd_loaded_rva = 0x04E51F40u;           // (streaming index) -> bool
 
+// Single pictures of the UI's texture packs (data/ttdb/ui), as
+// TXD::_REQUEST_TEXTURE_DICTS_ASYNC / _MARK_TEXTURE_DICTS_AS_NO_LONGER_NEEDED
+// use them, minus the script's resource list and the async result (its type
+// number belongs to the running script program). The game loads such pictures
+// in groups named by a hash over their keys; a group of one goes by its
+// picture's own key. It has room for 100 groups, its own scripts' included.
+// The native looks every key up, then builds a 0x38-byte script resource (type
+// 7, vtable 0x063098D0) from a script array of keys: the constructor takes a
+// reference on the group, makes it when it is new, and keeps the group's id at
+// +0x10 (-1: no room, nothing taken); its slot 5 gives the reference back. The
+// references are counted: a hold VISE gives back leaves the scripts' alone.
+// The tables live until the game exits, so a hold outlasts a save load.
+constexpr uint32_t ui_picture_find_rva = 0x04F66960u;          // (key) -> entry or null
+constexpr uint32_t ui_picture_loaded_rva = 0x044F1730u;        // (group name) -> bool
+constexpr uint32_t ui_picture_group_rva = 0x044F9770u;         // (script array of keys) -> group id
+constexpr uint32_t ui_picture_resource_ctor_rva = 0x029E8E30u; // (object, script array) -> object
+constexpr uint32_t ui_picture_resource_vtable_rva = 0x063098D0u;
+constexpr uint32_t ui_picture_resource_release_rva = 0x029E8E20u; // vtable +0x28: (object)
+constexpr std::size_t ui_picture_resource_group_off = 0x10u;      // i32 group id
+
 // Text hook: a reserved hash range ("LARP") and a bounded string map.
 constexpr uint32_t text_hash_base = 0x4C415250u;
 constexpr uint32_t text_hash_first = text_hash_base + 1u;
@@ -289,6 +309,24 @@ constexpr SymbolSpec texture_set_symbols[] = {
      "48 8B 01 FF 49 10 75 2A 49 B8 00 00 00 00 FF FF"},
 };
 
+constexpr SymbolSpec ui_picture_symbols[] = {
+    // The nine-byte TLS load is rewritten by DLL-mapped runners.
+    {"ui_picture.find", ui_picture_find_rva,
+     "56 48 83 EC 20 ?? ?? ?? ?? ?? ?? ?? ?? ?? 48 89 CE 48 8B 00 83 B8 20 0B 00 00 00 75 1E "
+     "E8 2E 33 18 FB 48 89 F1 E8 36 01 00 00"},
+    {"ui_picture.loaded", ui_picture_loaded_rva,
+     "56 48 83 EC 30 48 8D 54 24 2C C7 02 00 00 00 80 E8 5B 02 00 00 84 C0 74 0D"},
+    // Pins the resource type, the group call and the vtable.
+    {"ui_picture.resource", ui_picture_resource_ctor_rva,
+     "56 57 48 83 EC 28 48 89 D6 66 BA 07 00 41 B8 FF FF FF FF 48 89 CF E8 55 2C 35 FE "
+     "48 8D 05 7E 0A 92 03 48 89 F1 48 89 07 E8 13 09 B1 01 89 47 10"},
+    {"ui_picture.release", ui_picture_resource_release_rva, "8B 49 10 E9 68 19 B1 01"},
+    // The script array as the group call reads it: count, element size, first key.
+    {"ui_picture.array.count", ui_picture_group_rva + 0x36u, "45 8B 66 08"},
+    {"ui_picture.array.stride", ui_picture_group_rva + 0x5Cu, "41 8B 46 10"},
+    {"ui_picture.array.key", ui_picture_group_rva + 0x6Cu, "4F 8B 44 06 28"},
+};
+
 constexpr SymbolSpec page_symbols[] = {
     {"text.lookup", 0x37580D0u, "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 78"},
     {"page.alert_manager", 0x53D54B0u, "48 8B 05 41 F9 A4 04 C3"},
@@ -397,6 +435,10 @@ constexpr DataPointerCheck archive_data_checks[] = {
 
 constexpr DataPointerCheck texture_set_data_checks[] = {
     {txd_resource_vtable_rva, 0x28u, txd_resource_release_rva},
+};
+
+constexpr DataPointerCheck ui_picture_data_checks[] = {
+    {ui_picture_resource_vtable_rva, 0x28u, ui_picture_resource_release_rva},
 };
 
 constexpr uint32_t pause_settings_label = 0x2226FB22u; // the stock Settings row label
@@ -802,6 +844,8 @@ constexpr std::size_t archive_symbol_count = std::size(archive_symbols);
 constexpr std::size_t archive_data_check_count = std::size(archive_data_checks);
 constexpr std::size_t texture_set_symbol_count = std::size(texture_set_symbols);
 constexpr std::size_t texture_set_data_check_count = std::size(texture_set_data_checks);
+constexpr std::size_t ui_picture_symbol_count = std::size(ui_picture_symbols);
+constexpr std::size_t ui_picture_data_check_count = std::size(ui_picture_data_checks);
 constexpr std::size_t page_symbol_count = std::size(page_symbols);
 constexpr std::size_t radio_symbol_count = std::size(radio_symbols);
 constexpr std::size_t radio_registry_symbol_count = std::size(radio_registry_symbols);
@@ -10550,17 +10594,20 @@ vise_status_t texture_set_request_impl(GameUiRuntime& runtime, uint64_t key, int
     if (runtime.texture_sets_closing.load(std::memory_order_acquire))
         return VISE_ERR_UNAVAILABLE;
     if (auto* held = held_texture_set(runtime, key)) {
-        const int32_t loaded = calls.loaded(calls.user, held->index);
+        const int32_t loaded = calls.loaded(calls.user, key, held->index);
         if (loaded < 0)
             return VISE_ERR_INTERNAL;
         *out_loaded = loaded > 0 ? 1 : 0;
         return VISE_OK;
     }
     uint32_t index = 0u;
-    if (!calls.find(calls.user, key, &index))
-        return runtime.texture_sets_faulted.load(std::memory_order_acquire) ? VISE_ERR_INTERNAL
-                                                                            : VISE_ERR_NOT_FOUND;
-    const int32_t loaded = calls.loaded(calls.user, index);
+    if (!calls.find(calls.user, key, &index)) {
+        if (runtime.texture_sets_faulted.load(std::memory_order_acquire))
+            return VISE_ERR_INTERNAL;
+        // Without the picture calls nobody can tell whether the key is a picture's.
+        return runtime.ui_pictures_ready ? VISE_ERR_NOT_FOUND : VISE_ERR_NOT_SUPPORTED;
+    }
+    const int32_t loaded = calls.loaded(calls.user, key, index);
     if (loaded < 0)
         return VISE_ERR_INTERNAL;
     if (loaded > 0) {
@@ -10572,8 +10619,9 @@ vise_status_t texture_set_request_impl(GameUiRuntime& runtime, uint64_t key, int
     if (!free_slot)
         return VISE_ERR_OUT_OF_MEMORY;
     std::memset(free_slot->object, 0, sizeof(free_slot->object));
-    if (!calls.request(calls.user, index, free_slot->object))
-        return VISE_ERR_INTERNAL;
+    const int32_t asked = calls.request(calls.user, key, index, free_slot->object);
+    if (asked <= 0)
+        return asked == 0 ? VISE_ERR_OUT_OF_MEMORY : VISE_ERR_INTERNAL;
     free_slot->key = key;
     free_slot->index = index;
     return VISE_OK;
@@ -13986,6 +14034,55 @@ void txd_release_thunk(void* user)
                                                 txd_resource_release_rva))(call.object);
 }
 
+// The index of a single picture: the key is all the game needs. No dictionary
+// has it, theirs end at bit 27.
+constexpr uint32_t ui_picture_index = 0xFFFFFFFFu;
+
+void ui_picture_find_thunk(void* user)
+{
+    auto& call = *static_cast<TextureSetCall*>(user);
+    using Fn = const void* (*)(uint64_t);
+    call.found = reinterpret_cast<Fn>(static_cast<uintptr_t>(
+                     call.runtime->image_base + ui_picture_find_rva))(call.key) != nullptr;
+}
+
+void ui_picture_loaded_thunk(void* user)
+{
+    auto& call = *static_cast<TextureSetCall*>(user);
+    using Fn = bool (*)(uint64_t);
+    call.loaded = reinterpret_cast<Fn>(static_cast<uintptr_t>(call.runtime->image_base +
+                                                              ui_picture_loaded_rva))(call.key);
+}
+
+void ui_picture_request_thunk(void* user)
+{
+    auto& call = *static_cast<TextureSetCall*>(user);
+    // A script array with one key.
+    alignas(16) unsigned char keys[0x30]{};
+    const uint32_t count = 1u;
+    const uint32_t stride = sizeof(uint64_t);
+    std::memcpy(keys + 0x08, &count, sizeof(count));
+    std::memcpy(keys + 0x10, &stride, sizeof(stride));
+    std::memcpy(keys + 0x28, &call.key, sizeof(call.key));
+    using Fn = void* (*)(void*, const void*);
+    (void)reinterpret_cast<Fn>(static_cast<uintptr_t>(
+        call.runtime->image_base + ui_picture_resource_ctor_rva))(call.object, keys);
+}
+
+void ui_picture_release_thunk(void* user)
+{
+    auto& call = *static_cast<TextureSetCall*>(user);
+    using Fn = void (*)(void*);
+    reinterpret_cast<Fn>(static_cast<uintptr_t>(
+        call.runtime->image_base + ui_picture_resource_release_rva))(call.object);
+}
+
+void turn_texture_sets_off(GameUiRuntime& runtime, const char* why) noexcept
+{
+    if (!runtime.texture_sets_faulted.exchange(true))
+        report(runtime, why);
+}
+
 bool texture_set_guarded(TextureSetCall& call, GuardedFn fn) noexcept
 {
     GameUiRuntime& runtime = *call.runtime;
@@ -13998,45 +14095,70 @@ bool texture_set_guarded(TextureSetCall& call, GuardedFn fn) noexcept
     }
     if (!faulted)
         return true;
-    if (!runtime.texture_sets_faulted.exchange(true))
-        report(runtime, "game ui: a game texture-set call faulted; texture sets are off until "
-                        "the game restarts");
+    turn_texture_sets_off(runtime, "game ui: a game texture-set call faulted; texture sets are off "
+                                   "until the game restarts");
     return false;
 }
 
-bool txd_object_is_ours(const GameUiRuntime& runtime, const void* object) noexcept
+// Whether a script resource of the kind with this vtable is in `object`.
+bool texture_set_object_is(const GameUiRuntime& runtime, const void* object, uint32_t vtable_rva) noexcept
 {
     void* vtable = nullptr;
     std::memcpy(&vtable, object, sizeof(vtable));
-    return vtable == reinterpret_cast<void*>(
-                         static_cast<uintptr_t>(runtime.image_base + txd_resource_vtable_rva));
+    return vtable == reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + vtable_rva));
 }
 
+// A dictionary wins over a single picture by the same key.
 bool live_txd_find(void* user, uint64_t key, uint32_t* out_index)
 {
     TextureSetCall call{static_cast<GameUiRuntime*>(user)};
     call.key = key;
-    if (!texture_set_guarded(call, txd_find_thunk) || !call.found)
+    if (!texture_set_guarded(call, txd_find_thunk))
         return false;
-    *out_index = call.index;
+    if (call.found) {
+        *out_index = call.index;
+        return true;
+    }
+    if (!call.runtime->ui_pictures_ready || !texture_set_guarded(call, ui_picture_find_thunk) ||
+        !call.found)
+        return false;
+    *out_index = ui_picture_index;
     return true;
 }
 
-int32_t live_txd_loaded(void* user, uint32_t index)
+int32_t live_txd_loaded(void* user, uint64_t key, uint32_t index)
 {
     TextureSetCall call{static_cast<GameUiRuntime*>(user)};
+    call.key = key;
     call.index = index;
-    if (!texture_set_guarded(call, txd_loaded_thunk))
+    if (!texture_set_guarded(call, index == ui_picture_index ? ui_picture_loaded_thunk
+                                                             : txd_loaded_thunk))
         return -1;
     return call.loaded ? 1 : 0;
 }
 
-bool live_txd_request(void* user, uint32_t index, void* object)
+int32_t live_txd_request(void* user, uint64_t key, uint32_t index, void* object)
 {
     TextureSetCall call{static_cast<GameUiRuntime*>(user)};
+    call.key = key;
     call.index = index;
     call.object = object;
-    return texture_set_guarded(call, txd_request_thunk) && txd_object_is_ours(*call.runtime, object);
+    const bool picture = index == ui_picture_index;
+    if (!texture_set_guarded(call, picture ? ui_picture_request_thunk : txd_request_thunk))
+        return -1;
+    if (!texture_set_object_is(*call.runtime, object,
+                               picture ? ui_picture_resource_vtable_rva : txd_resource_vtable_rva)) {
+        // Whatever it holds cannot be given back: not once more on every tick.
+        turn_texture_sets_off(*call.runtime, "game ui: a game texture-set call made no script resource; "
+                                             "texture sets are off until the game restarts");
+        return -1;
+    }
+    if (!picture)
+        return 1;
+    int32_t group = -1;
+    std::memcpy(&group, static_cast<const unsigned char*>(object) + ui_picture_resource_group_off,
+                sizeof(group));
+    return group != -1 ? 1 : 0;
 }
 
 int32_t live_txd_release(void* user, void* object)
@@ -14045,7 +14167,9 @@ int32_t live_txd_release(void* user, void* object)
     call.object = object;
     if (call.runtime->texture_sets_faulted.load(std::memory_order_acquire))
         return 0; // not tried
-    if (!txd_object_is_ours(*call.runtime, object))
+    if (texture_set_object_is(*call.runtime, object, ui_picture_resource_vtable_rva))
+        return texture_set_guarded(call, ui_picture_release_thunk) ? 1 : -1;
+    if (!texture_set_object_is(*call.runtime, object, txd_resource_vtable_rva))
         return 1; // nothing of ours in it to give back
     return texture_set_guarded(call, txd_release_thunk) ? 1 : -1;
 }
@@ -14264,6 +14388,11 @@ void fill_map_rows_symbols(uint64_t image_base, GameUiGame& game) noexcept
 }
 
 } // namespace
+
+void game_ui_bind_texture_sets(GameUiRuntime& runtime) noexcept
+{
+    fill_texture_set_calls(runtime);
+}
 
 uint64_t game_ui_picture_key(std::string_view name) noexcept
 {
@@ -17280,6 +17409,7 @@ bool init_game_ui(
         if (!runtime.archive_watch_on.load(std::memory_order_acquire))
             runtime.archives_ready = false;
         runtime.texture_sets_ready = false;
+        runtime.ui_pictures_ready = false;
         runtime.map_symbols_ok = false;
         runtime.map_ready.store(false, std::memory_order_release);
         runtime.map_sprites_symbols_ok = false;
@@ -17323,6 +17453,7 @@ bool init_game_ui(
         runtime.archives_faulted.store(false);
     }
     runtime.texture_sets_ready = false;
+    runtime.ui_pictures_ready = false;
     runtime.texture_sets_faulted.store(false);
     runtime.texture_sets_closing.store(false);
     {
@@ -17565,6 +17696,13 @@ bool init_game_ui(
         txd_bucket_count_rva < image_size && txd_first_index_rva < image_size) {
         fill_texture_set_calls(runtime);
         runtime.texture_sets_ready = true;
+        uint32_t ui_picture_verified = 0u;
+        uint32_t ui_picture_missing = 0u;
+        runtime.ui_pictures_ready =
+            verify_symbols(ui_picture_symbols, ui_picture_symbol_count, image_base, image_size,
+                           ui_picture_verified, ui_picture_missing) &&
+            verify_data_checks(ui_picture_data_checks, ui_picture_data_check_count, image_base,
+                               image_size);
     }
 
     uint32_t override_verified = 0u;

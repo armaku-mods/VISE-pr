@@ -1971,6 +1971,7 @@ struct FakeSets {
     int finds = 0;
     int requests = 0;
     int releases = 0;
+    int32_t request_answer = 1;
     bool release_skips = false;
 } g_sets;
 
@@ -1984,16 +1985,17 @@ bool fake_set_find(void*, uint64_t key, uint32_t* out_index)
     return true;
 }
 
-int32_t fake_set_loaded(void*, uint32_t index)
+int32_t fake_set_loaded(void*, uint64_t, uint32_t index)
 {
     return g_sets.loaded[index];
 }
 
-bool fake_set_request(void*, uint32_t, void* object)
+int32_t fake_set_request(void*, uint64_t, uint32_t, void* object)
 {
     ++g_sets.requests;
-    std::memset(object, 0xAB, 8u);
-    return true;
+    if (g_sets.request_answer == 1)
+        std::memset(object, 0xAB, 8u);
+    return g_sets.request_answer;
 }
 
 int32_t fake_set_release(void*, void* object)
@@ -2014,6 +2016,7 @@ void setup_sets_runtime(GameUiRuntime& runtime)
     runtime.game.texture_sets.request = &fake_set_request;
     runtime.game.texture_sets.release = &fake_set_release;
     runtime.texture_sets_ready = true;
+    runtime.ui_pictures_ready = true;
 }
 
 bool test_texture_set_hold()
@@ -2069,6 +2072,23 @@ bool test_texture_set_hold()
     runtime.texture_sets_ready = false;
     CHECK(api->texture_set_request(api->ctx, controls, &loaded) == VISE_ERR_NOT_SUPPORTED);
     runtime.texture_sets_ready = true;
+
+    // Without the single pictures' calls an unknown key may still be a picture's.
+    runtime.ui_pictures_ready = false;
+    CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_SUPPORTED);
+    runtime.ui_pictures_ready = true;
+
+    // A hold the game has no room for, or one whose call failed, is not kept.
+    g_sets.loaded[5u] = 0;
+    g_sets.request_answer = 0;
+    CHECK(api->texture_set_request(api->ctx, controls, &loaded) == VISE_ERR_OUT_OF_MEMORY && loaded == 0);
+    CHECK(api->texture_set_release(api->ctx, controls) == VISE_ERR_NOT_FOUND);
+    g_sets.request_answer = -1;
+    CHECK(api->texture_set_request(api->ctx, controls, &loaded) == VISE_ERR_INTERNAL && loaded == 0);
+    CHECK(api->texture_set_release(api->ctx, controls) == VISE_ERR_NOT_FOUND);
+    g_sets.request_answer = 1;
+    CHECK(api->texture_set_request(api->ctx, controls, &loaded) == VISE_OK && loaded == 0);
+    CHECK(api->texture_set_release(api->ctx, controls) == VISE_OK);
     return true;
 }
 
@@ -2137,6 +2157,340 @@ bool test_texture_sets_go_back_on_the_game_thread()
     CHECK(g_sets.releases == 1);
     return true;
 }
+
+#if (defined(_WIN32) && defined(_M_X64)) || (defined(__linux__) && defined(__x86_64__))
+// A game image of the test's own for the live texture-set calls: address space
+// as large as the game's, with only the written pages in memory.
+class TestImage {
+public:
+    static constexpr std::size_t size = 0x0AB44000u;
+
+    TestImage()
+    {
+#if defined(_WIN32)
+        base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
+#else
+        void* const at = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        base_ = at == MAP_FAILED ? nullptr : static_cast<uint8_t*>(at);
+#endif
+    }
+    ~TestImage()
+    {
+        if (base_ == nullptr)
+            return;
+#if defined(_WIN32)
+        (void)VirtualFree(base_, 0u, MEM_RELEASE);
+#else
+        (void)munmap(base_, size);
+#endif
+    }
+    TestImage(const TestImage&) = delete;
+    TestImage& operator=(const TestImage&) = delete;
+
+    uint64_t base() const { return reinterpret_cast<uintptr_t>(base_); }
+
+    bool write(uint32_t rva, const void* bytes, std::size_t count)
+    {
+        constexpr std::size_t page = 4096u;
+        if (base_ == nullptr || rva + count > size)
+            return false;
+        const std::size_t first = rva / page * page;
+        const std::size_t length = (rva + count + page - 1u) / page * page - first;
+#if defined(_WIN32)
+        if (VirtualAlloc(base_ + first, length, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == nullptr)
+            return false;
+#else
+        if (mprotect(base_ + first, length, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+            return false;
+#endif
+        std::memcpy(base_ + rva, bytes, count);
+        return true;
+    }
+
+    // The game function at `rva` is the test's `fn`: mov rax, fn; jmp rax.
+    template <typename Fn>
+    bool function(uint32_t rva, Fn* fn)
+    {
+        std::array<uint8_t, 12> code{0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+        const auto target = reinterpret_cast<uintptr_t>(fn);
+        std::memcpy(code.data() + 2u, &target, sizeof(target));
+        return write(rva, code.data(), code.size());
+    }
+
+private:
+    uint8_t* base_ = nullptr;
+};
+
+// The game's side of the live calls: one dictionary and the picture groups. The
+// addresses below are the txd_* and ui_picture_* ones of game_ui.cpp.
+struct LiveSets {
+    static constexpr uint64_t dictionary = 0x1111222233334444ull;
+    static constexpr uint32_t dictionary_slot = 9u;
+    static constexpr uint32_t module = 4u;
+    static constexpr uint32_t first_index = 1000u;
+
+    uint64_t base = 0u;
+    uint64_t lock_object = 0u;
+    int lock_depth = 0;
+    bool unlocked_call = false;
+    std::map<uint64_t, int> groups;     // a picture's key -> references
+    std::map<uint64_t, bool> pictures;  // a picture's key -> loaded once held
+    int32_t dictionary_holds = 0;
+    bool dictionary_loaded = false;
+    uint32_t streaming_index = 0u;
+    bool no_room = false;
+    bool foreign_object = false;
+    bool fault_in_request = false;
+    bool fault_in_release = false;
+    int finds = 0;
+
+    void called() { unlocked_call = unlocked_call || lock_depth != 1; }
+} g_live;
+
+void live_lock(void* object)
+{
+    if (reinterpret_cast<uintptr_t>(object) == g_live.lock_object)
+        ++g_live.lock_depth;
+}
+
+void live_unlock(void* object)
+{
+    if (reinterpret_cast<uintptr_t>(object) == g_live.lock_object)
+        --g_live.lock_depth;
+}
+
+bool live_dictionary_loaded(uint32_t streaming_index)
+{
+    g_live.called();
+    g_live.streaming_index = streaming_index;
+    return g_live.dictionary_loaded;
+}
+
+// A script resource as the game's constructors leave it: vtable, kind, id at +0x10.
+void* live_resource(void* object, uint32_t vtable_rva, uint16_t kind, int32_t id)
+{
+    auto* const bytes = static_cast<uint8_t*>(object);
+    const uint64_t vtable = g_live.base + (g_live.foreign_object ? 0x1000u : vtable_rva);
+    std::memset(bytes, 0, 0x38u);
+    std::memcpy(bytes, &vtable, sizeof(vtable));
+    std::memcpy(bytes + 0x08u, &kind, sizeof(kind));
+    std::memcpy(bytes + 0x10u, &id, sizeof(id));
+    return object;
+}
+
+void* live_dictionary_resource(void* object, uint32_t index)
+{
+    g_live.called();
+    ++g_live.dictionary_holds;
+    return live_resource(object, 0x06309860u, 6u, static_cast<int32_t>(index));
+}
+
+void live_dictionary_release(void* object)
+{
+    g_live.called();
+    int32_t index = 0;
+    std::memcpy(&index, static_cast<const uint8_t*>(object) + 0x10u, sizeof(index));
+    if (index == static_cast<int32_t>(LiveSets::module << 22 | LiveSets::dictionary_slot))
+        --g_live.dictionary_holds;
+}
+
+const void* live_picture_find(uint64_t key)
+{
+    g_live.called();
+    ++g_live.finds;
+    const auto it = g_live.pictures.find(key);
+    return it == g_live.pictures.end() ? nullptr : &*it;
+}
+
+bool live_picture_loaded(uint64_t group)
+{
+    g_live.called();
+    return g_live.groups.count(group) != 0u && g_live.pictures[group];
+}
+
+void live_fault()
+{
+#if defined(_WIN32)
+    const volatile std::uintptr_t address = 0u;
+    (void)*reinterpret_cast<const volatile uint8_t*>(address);
+#else
+    std::raise(SIGSEGV);
+#endif
+}
+
+// The group's id is its key's low 31 bits here, which the release gives back.
+void* live_picture_resource(void* object, const void* keys)
+{
+    g_live.called();
+    if (g_live.fault_in_request)
+        live_fault();
+    const auto* const array = static_cast<const uint8_t*>(keys);
+    uint32_t count = 0u;
+    uint32_t stride = 0u;
+    uint64_t key = 0u;
+    std::memcpy(&count, array + 0x08u, sizeof(count));
+    std::memcpy(&stride, array + 0x10u, sizeof(stride));
+    std::memcpy(&key, array + 0x28u, sizeof(key));
+    if (count != 1u || stride != sizeof(key) || g_live.no_room)
+        return live_resource(object, 0x063098D0u, 7u, -1);
+    ++g_live.groups[key];
+    return live_resource(object, 0x063098D0u, 7u, static_cast<int32_t>(key & 0x7FFFFFFFu));
+}
+
+void live_picture_release(void* object)
+{
+    g_live.called();
+    if (g_live.fault_in_release)
+        live_fault();
+    int32_t group = -1;
+    std::memcpy(&group, static_cast<const uint8_t*>(object) + 0x10u, sizeof(group));
+    for (auto it = g_live.groups.begin(); it != g_live.groups.end(); ++it) {
+        if (static_cast<int32_t>(it->first & 0x7FFFFFFFu) != group)
+            continue;
+        if (--it->second == 0)
+            g_live.groups.erase(it);
+        return;
+    }
+}
+
+// Single UI pictures through the live calls: the key is looked up as a
+// dictionary first, then as a picture; a picture is held as a group of one.
+bool test_ui_pictures_live()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    TestImage image;
+    CHECK(image.base() != 0u);
+    g_live = {};
+    g_live.base = image.base();
+    g_live.lock_object = image.base() + 0xAAD44E0u;
+    CHECK(image.function(0x4B40u, &live_lock) && image.function(0x4D9DAB0u, &live_unlock));
+    CHECK(image.function(0x04E51F40u, &live_dictionary_loaded));
+    CHECK(image.function(0x05B979E0u, &live_dictionary_resource));
+    CHECK(image.function(0x029E8D70u, &live_dictionary_release));
+    CHECK(image.function(0x04F66960u, &live_picture_find));
+    CHECK(image.function(0x044F1730u, &live_picture_loaded));
+    CHECK(image.function(0x029E8E30u, &live_picture_resource));
+    CHECK(image.function(0x029E8E20u, &live_picture_release));
+    // The dictionary store: one bucket with one entry.
+    struct Entry {
+        uint64_t key;
+        uint32_t slot;
+        uint32_t next;
+    } const entry{LiveSets::dictionary, LiveSets::dictionary_slot, 0xFFFFFFFFu};
+    const uint32_t bucket = 0u;
+    const uint32_t bucket_count = 1u;
+    const Entry* const entries = &entry;
+    const uint32_t* const buckets = &bucket;
+    CHECK(image.write(0x0AB42F08u, &entries, sizeof(entries)));
+    CHECK(image.write(0x0AB42F18u, &buckets, sizeof(buckets)));
+    CHECK(image.write(0x0AB42F20u, &bucket_count, sizeof(bucket_count)));
+    CHECK(image.write(0x0AB42E90u, &LiveSets::first_index, sizeof(uint32_t)));
+    CHECK(image.write(0x0AB42E94u, &LiveSets::module, sizeof(uint32_t)));
+    runtime.image_base = image.base();
+    game_ui_bind_texture_sets(runtime);
+    runtime.texture_sets_ready = true;
+    runtime.ui_pictures_ready = true;
+    const auto* api = make_game_ui_api(runtime);
+
+    const uint64_t photo = game_ui_picture_key("phone_home_background_01");
+    const uint64_t logo = 0xC110EFD800000001ull;
+    g_live.pictures = {{photo, false}, {logo, true}, {LiveSets::dictionary, true}};
+    int32_t loaded = -1;
+
+    // Asked for once and held; loaded later; given back once.
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK && loaded == 0);
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK && loaded == 0);
+    CHECK(g_live.groups.at(photo) == 1);
+    g_live.pictures[photo] = true;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK && loaded == 1);
+    CHECK(api->texture_set_release(api->ctx, photo) == VISE_OK && g_live.groups.empty());
+    CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
+
+    // One a game script has loaded is drawn as it is and keeps its reference.
+    g_live.groups[logo] = 1;
+    CHECK(api->texture_set_request(api->ctx, logo, &loaded) == VISE_OK && loaded == 1);
+    CHECK(api->texture_set_release(api->ctx, logo) == VISE_ERR_NOT_FOUND);
+    CHECK(g_live.groups.at(logo) == 1);
+    g_live.groups.clear();
+
+    // A key that is both a dictionary's and a picture's is the dictionary's.
+    const int finds = g_live.finds;
+    CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK && loaded == 0);
+    CHECK(g_live.finds == finds && g_live.dictionary_holds == 1 && g_live.groups.empty());
+    CHECK(g_live.streaming_index == LiveSets::first_index + LiveSets::dictionary_slot);
+    g_live.dictionary_loaded = true;
+    CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK && loaded == 1);
+    CHECK(api->texture_set_release(api->ctx, LiveSets::dictionary) == VISE_OK);
+    CHECK(g_live.dictionary_holds == 0);
+
+    // Unknown keys, and pictures when their calls did not match this build.
+    CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_FOUND);
+    runtime.ui_pictures_ready = false;
+    const int finds_without = g_live.finds;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK && loaded == 1);
+    CHECK(g_live.finds == finds_without);
+    runtime.ui_pictures_ready = true;
+
+    // No group left: nothing is held, and a later call tries again.
+    g_live.pictures[photo] = false;
+    g_live.no_room = true;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_OUT_OF_MEMORY && loaded == 0);
+    CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
+    g_live.no_room = false;
+    CHECK(!runtime.texture_sets_faulted.load());
+
+    // Off the game thread nothing is asked of the game.
+    g_fake.thread_ok = false;
+    const int finds_on_thread = g_live.finds;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_UNAVAILABLE);
+    CHECK(g_live.finds == finds_on_thread);
+    g_fake.thread_ok = true;
+
+    // An object that is not the game's picture resource is not held, and not asked for again.
+    g_live.foreign_object = true;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_INTERNAL);
+    CHECK(runtime.texture_sets_faulted.load());
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_INTERNAL);
+    CHECK(g_live.groups.at(photo) == 1);
+    CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
+    g_live.foreign_object = false;
+    g_live.groups.clear();
+    runtime.texture_sets_faulted.store(false);
+
+    // Shutdown gives held pictures and dictionaries back, each its own way.
+    g_live.dictionary_loaded = false;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK);
+    CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK);
+    CHECK(g_live.groups.at(photo) == 1 && g_live.dictionary_holds == 1);
+    game_ui_shutdown(runtime);
+    CHECK(g_live.groups.empty() && g_live.dictionary_holds == 0);
+
+    // A fault in a picture call turns the sets off and leaves the lock free.
+    g_live.fault_in_request = true;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_INTERNAL);
+    CHECK(runtime.texture_sets_faulted.load());
+    g_live.fault_in_request = false;
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_INTERNAL);
+    CHECK(g_live.groups.empty() && g_live.lock_depth == 0);
+
+    // One in the release loses the hold: it is not tried a second time.
+    runtime.texture_sets_faulted.store(false);
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK);
+    g_live.fault_in_release = true;
+    CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_INTERNAL);
+    CHECK(runtime.texture_sets_faulted.load());
+    g_live.fault_in_release = false;
+    CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
+    CHECK(g_live.groups.at(photo) == 1);
+    CHECK(g_live.lock_depth == 0 && !g_live.unlocked_call);
+    return true;
+}
+#else
+bool test_ui_pictures_live() { return true; }
+#endif
 
 bool test_text_hook()
 {
@@ -8236,7 +8590,7 @@ int main()
         !test_atlas_names_start_up_archives_when_the_font_is_missing() ||
 #endif
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
-        !test_texture_sets_go_back_on_the_game_thread() ||
+        !test_texture_sets_go_back_on_the_game_thread() || !test_ui_pictures_live() ||
         !test_text_hook() || !test_text_hook_bounds() || !test_text_key_lifecycle() || !test_text_set_lifecycle() ||
         !test_label_pool_full() || !test_bridge_pool_full() || !test_label_skips_title_text() ||
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)

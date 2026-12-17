@@ -23,15 +23,18 @@
 namespace vise::core {
 
 // The game's texture-set store (byte-checked before use, or fakes in tests).
-// An index names a set in the store; a hold is a 64-byte object the game's
-// script-resource code fills in and later gives back.
+// An index names a set in the store, or says that the key is a single UI
+// picture's; a hold is a 64-byte object the game's script-resource code fills
+// in and later gives back.
 struct GameTextureSetCalls {
-    // The set's index, or false when the game has no set by that key.
+    // The key's index, or false when none was found or the look-up failed.
     bool (*find)(void* user, uint64_t key, uint32_t* out_index) = nullptr;
     // 1 loaded, 0 not loaded, < 0 the call failed.
-    int32_t (*loaded)(void* user, uint32_t index) = nullptr;
-    // Asks the game to load the set and keep it: fills in `object`.
-    bool (*request)(void* user, uint32_t index, void* object) = nullptr;
+    int32_t (*loaded)(void* user, uint64_t key, uint32_t index) = nullptr;
+    // Asks the game to load the set or picture and keep it: fills in `object`.
+    // 1 asked, 0 the game has no room for it (nothing is held), < 0 the call
+    // failed.
+    int32_t (*request)(void* user, uint64_t key, uint32_t index, void* object) = nullptr;
     // Gives the hold made by request back: 1 given back, 0 not tried (the hold
     // stays and may be given back later), < 0 the call faulted (the hold is
     // lost: never tried again).
@@ -729,7 +732,8 @@ struct GameUiRuntime {
     GameAtlas game_atlas;
     bool atlas_draw_inline = false; // tests: draw on the calling thread
 
-    // Game texture sets VISE holds for scripts (texture_set_request).
+    // Game texture sets and single UI pictures VISE holds for scripts
+    // (texture_set_request).
     struct HeldTextureSet {
         uint64_t key = 0u; // 0: free
         uint32_t index = 0u;
@@ -738,6 +742,7 @@ struct GameUiRuntime {
     };
     static constexpr std::size_t max_texture_sets = 32u;
     bool texture_sets_ready = false;               // the set calls are byte-checked
+    bool ui_pictures_ready = false;                // and those for single UI pictures
     std::atomic<bool> texture_sets_faulted{false}; // a set call faulted: off for the session
     std::atomic<bool> texture_sets_closing{false}; // VISE is unloading: no new holds
     // Shutdown asks the game thread to give the holds back (game_ui_release_on_game_thread);
@@ -826,6 +831,10 @@ inline constexpr std::array<uint32_t, 4> gameui_group_control_actions = {
 // of MurmurHash3 x64-128 (seed 0, lowercased). Exposed for the test host's
 // known-key check.
 uint64_t game_ui_picture_key(std::string_view name) noexcept;
+// Binds the live texture-set calls to runtime.image_base, whose code the
+// caller has checked. Exposed for the test host, which runs them against an
+// image of its own.
+void game_ui_bind_texture_sets(GameUiRuntime& runtime) noexcept;
 inline constexpr uint32_t picture_rgba_max_side = 4096u;
 // picture_load (WIC) refuses a side above this, and the asset override uses
 // the same limit. The old 512 cap was added after a wrapped 1280x720 crashed

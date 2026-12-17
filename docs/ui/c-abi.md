@@ -115,7 +115,8 @@ NUL-terminated UTF-8, at most 255 bytes, no control characters.
 
 The struct only grows at its end. The newest entries, after `picture_bind`, are `game_atlas`
 (the UI kit's atlas of the game's own font and button icons) and `texture_set_request` /
-`texture_set_release` (the game's own texture sets); [pictures.md](pictures.md) describes them.
+`texture_set_release` (the game's own texture sets and single UI pictures);
+[pictures.md](pictures.md) describes them.
 `mission_flag_get` follows `phone_app_poll` and reads the flag `MISC::SET_MISSION_FLAG` sets.
 `phone_app_add_clone` and `phone_app_lock` follow it. `save_data_get` and `save_data_set` expose
 script data in story saves. The phone label API adds `phone_label_watch`, `phone_label_show` and

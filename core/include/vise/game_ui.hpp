@@ -487,14 +487,20 @@ typedef struct vise_gameui_api_v1 {
         const vise_gameui_atlas** out_atlas,
         const char** out_reason);
 
-    /* Game texture sets (the game's own picture dictionaries), on the game
-     * thread. set_key is the set's 64-bit name hash. texture_set_request asks
+    /* Game texture sets (the game's own picture dictionaries, or one single
+     * picture of its UI texture packs), on the game thread. set_key is the
+     * set's or the picture's 64-bit name hash. texture_set_request asks
      * the game to load the set and holds it until texture_set_release;
      * *out_loaded is 1 once its pictures can be drawn, 0 while loading. A set
      * the game has loaded already is reported loaded and not held (release
      * then answers NOT_FOUND). At most 32 holds; VISE gives every hold back
      * when it unloads. NOT_FOUND: no set by that key; INVALID_ARG: a zero
-     * key, or one of VISE's own pictures. */
+     * key, or one of VISE's own pictures; OUT_OF_MEMORY: no hold is free, or
+     * the game has no room for another single picture (nothing is held);
+     * NOT_SUPPORTED: the loader did not match this build (also for a key that
+     * is no dictionary when only the single pictures' part did not);
+     * UNAVAILABLE: off the game thread, or VISE is unloading; INTERNAL: a game
+     * call failed, texture sets are off until the game restarts. */
     vise_status_t (VISE_CALL* texture_set_request)(void* ctx, uint64_t set_key, int32_t* out_loaded);
     vise_status_t (VISE_CALL* texture_set_release)(void* ctx, uint64_t set_key);
 
