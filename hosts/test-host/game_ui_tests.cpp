@@ -2430,8 +2430,11 @@ bool test_ui_pictures_live()
     runtime.ui_pictures_ready = false;
     const int finds_without = g_live.finds;
     CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_NOT_SUPPORTED);
-    CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK && loaded == 1);
-    CHECK(g_live.finds == finds_without);
+    g_live.dictionary_loaded = false;
+    CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK && loaded == 0);
+    CHECK(g_live.dictionary_holds == 1 && g_live.finds == finds_without);
+    CHECK(api->texture_set_release(api->ctx, LiveSets::dictionary) == VISE_OK);
+    CHECK(g_live.dictionary_holds == 0);
     runtime.ui_pictures_ready = true;
 
     // No group left: nothing is held, and a later call tries again.
@@ -2461,7 +2464,6 @@ bool test_ui_pictures_live()
     runtime.texture_sets_faulted.store(false);
 
     // Shutdown gives held pictures and dictionaries back, each its own way.
-    g_live.dictionary_loaded = false;
     CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK);
     CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK);
     CHECK(g_live.groups.at(photo) == 1 && g_live.dictionary_holds == 1);
@@ -2483,6 +2485,19 @@ bool test_ui_pictures_live()
     CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_INTERNAL);
     CHECK(runtime.texture_sets_faulted.load());
     g_live.fault_in_release = false;
+    CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
+    CHECK(g_live.groups.at(photo) == 1);
+
+    // Shutdown does not try it a second time either, and says that it was not given back.
+    runtime.texture_sets_faulted.store(false);
+    g_live.groups.clear();
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK);
+    g_live.fault_in_release = true;
+    static std::string last_line;
+    runtime.log = [](void*, const char* what) noexcept { last_line = what; };
+    game_ui_shutdown(runtime);
+    g_live.fault_in_release = false;
+    CHECK(last_line == "game ui: 1 texture sets not given back (a game call failed)");
     CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
     CHECK(g_live.groups.at(photo) == 1);
     CHECK(g_live.lock_depth == 0 && !g_live.unlocked_call);

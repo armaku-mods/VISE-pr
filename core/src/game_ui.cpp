@@ -10658,15 +10658,14 @@ void release_texture_sets(GameUiRuntime& runtime) noexcept
     for (auto& held : runtime.texture_sets) {
         if (held.key == 0u)
             continue;
-        if (!can_call || calls.release(calls.user, held.object) == 0)
+        if (!can_call || calls.release(calls.user, held.object) <= 0)
             ++kept;
         held = {};
     }
     if (kept != 0u) {
         char line[128];
-        std::snprintf(line, sizeof(line),
-                      "game ui: %u texture sets stay loaded (VISE unloaded off the game thread)",
-                      kept);
+        std::snprintf(line, sizeof(line), "game ui: %u texture sets not given back (%s)", kept,
+                      can_call ? "a game call failed" : "VISE unloaded off the game thread");
         report(runtime, line);
     }
 }
