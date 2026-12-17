@@ -1048,7 +1048,10 @@ void Trainer::detach_host() {
     }
     pending_spawn_ = {};
     prop_set_playback_ = {};
-    pending_weapon_ = {};
+    park_live_async_tasks();
+    if (release_pending_weapon()) {
+        pending_weapon_ = {};
+    }
     pending_tp_ = {};
     nitrous_ = {};
     noclip_target_ = {};
@@ -1303,6 +1306,9 @@ void Trainer::on_script_tick(double dt_seconds) {
         return;
     }
 
+    poll_deferred_outfit_collections(dt);
+    scarlett::poll_retired_async_tasks(inv_);
+
     if (vehicle_spawn_task_.active && pending_spawn_.phase != SpawnPhase::WaitingTaskResult) {
         // A cancelled spawn can still finish. Keep its task pinned until then.
         vise::NativeHandle abandoned{};
@@ -1364,6 +1370,15 @@ void Trainer::on_script_tick(double dt_seconds) {
             }
         };
         if (pending_spawn_.elapsed_sec + safe_dt > 8.0) discard_unfinished_garage_spawn();
+        if (pending_obj_spawn_.elapsed_sec + safe_dt > 8.0) {
+            (void)scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task);
+        }
+        if (pending_ped_morph_.elapsed_sec + safe_dt > 8.0) {
+            (void)scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task);
+        }
+        if (pending_bg_spawn_.elapsed_sec + safe_dt > 8.0) {
+            (void)scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
+        }
         expire_pending(pending_spawn_, SpawnPhase::Idle);
         if (prop_set_playback_.active()) {
             advance_object_spawn(ped, safe_dt);
@@ -4588,7 +4603,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             pending_spawn_.spawn_pos,
             pending_spawn_.spawn_heading,
             vehicle_spawn_task_, &reason)) {
-            if (scarlett::is_transient_task_token_reason(reason)) {
+            if (reason == "holder_still_pinned" || scarlett::is_transient_task_token_reason(reason)) {
                 pending_spawn_.waiting_for_task_token = true;
                 timing.back_off(elapsed);
                 return;
@@ -4801,7 +4816,7 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
         return;
     }
 
-    if (pending_weapon_.active) {
+    if (pending_weapon_.active || !release_pending_weapon()) {
         notify("Weapon request already pending");
         return;
     }
@@ -4831,7 +4846,6 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
         return;
     }
     if (scarlett::is_transient_task_token_reason(give_reason)) {
-        pending_weapon_ = {};
         pending_weapon_.active = true;
         pending_weapon_.owner_ped = ped;
         pending_weapon_.weapon_key = weapon_key;
@@ -4850,7 +4864,6 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
         return;
     }
 
-    pending_weapon_ = {};
     pending_weapon_.active = true;
     pending_weapon_.owner_ped = ped;
     pending_weapon_.weapon_key = weapon_key;
@@ -4858,6 +4871,47 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
     pending_weapon_.already_owned = false;
     pending_weapon_.elapsed_sec = 0.0;
     notify("Acquiring " + display_name + "...");
+}
+
+bool Trainer::release_pending_weapon() {
+    if (!scarlett::retire_async_entity_task(pending_weapon_.give_task)) {
+        return false;
+    }
+    pending_weapon_ = {};
+    return true;
+}
+
+void Trainer::park_live_async_tasks() noexcept {
+    (void)scarlett::retire_async_entity_task(vehicle_spawn_task_);
+    (void)scarlett::retire_async_entity_task(pending_weapon_.give_task);
+    (void)scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task);
+    (void)scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task);
+    (void)scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
+    (void)scarlett::retire_async_entity_task(pending_wardrobe_op_.give_task);
+}
+
+void Trainer::defer_outfit_collection_release(uint32_t handle) {
+    enqueue_deferred_outfit_collection(deferred_outfit_collections_, handle, [this](uint32_t ready) {
+        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
+}
+
+void Trainer::poll_deferred_outfit_collections(double dt) {
+    if (!inv_.ready()) {
+        return;
+    }
+    vise_menu::poll_deferred_outfit_collections(deferred_outfit_collections_, dt, [this](uint32_t ready) {
+        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
+}
+
+void Trainer::flush_deferred_outfit_collections() {
+    if (!inv_.ready()) {
+        return;
+    }
+    vise_menu::flush_deferred_outfit_collections(deferred_outfit_collections_, [this](uint32_t ready) {
+        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
 }
 
 void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
@@ -4870,7 +4924,9 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
     pending_weapon_.elapsed_sec += dt;
 
     if (!handles_equal(ped, pending_weapon_.owner_ped)) {
-        pending_weapon_ = {};
+        if (!release_pending_weapon()) {
+            return;
+        }
         pending_weapon_kit_queue_.clear();
         pending_kit_name_.clear();
         pending_kit_granted_ = 0;
@@ -4896,7 +4952,9 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
         } else {
             const std::string name = pending_weapon_.display_name;
             const bool quiet = pending_weapon_.quiet_toast;
-            pending_weapon_ = {};
+            if (!release_pending_weapon()) {
+                return;
+            }
             if (!quiet) {
                 notify("Inventory rejected " + name);
             } else {
@@ -4913,7 +4971,9 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
         if (poll_rc < 0 && refused) {
             const std::string name = pending_weapon_.display_name;
             const bool quiet = pending_weapon_.quiet_toast;
-            pending_weapon_ = {};
+            if (!release_pending_weapon()) {
+                return;
+            }
             if (quiet) {
                 advance_weapon_kit_queue(ped);
             } else {
@@ -4944,7 +5004,9 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
         inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
         const std::string name = pending_weapon_.display_name;
         const bool quiet = pending_weapon_.quiet_toast;
-        pending_weapon_ = {};
+        if (!release_pending_weapon()) {
+            return;
+        }
         if (quiet) {
             ++pending_kit_granted_;
             advance_weapon_kit_queue(ped);
@@ -4957,7 +5019,9 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
     if (pending_weapon_.elapsed_sec >= 4.0) {
         const std::string name = pending_weapon_.display_name;
         const bool quiet = pending_weapon_.quiet_toast;
-        pending_weapon_ = {};
+        if (!release_pending_weapon()) {
+            return;
+        }
         if (quiet) {
             advance_weapon_kit_queue(ped);
         } else {
@@ -5004,7 +5068,10 @@ void Trainer::begin_weapon_loadout_preset(vise::NativeHandle ped, std::size_t pr
     }
 
     const auto& preset = kWeaponLoadoutPresets[preset_index];
-    pending_weapon_ = {};
+    if (!release_pending_weapon()) {
+        notify("Weapon request already pending");
+        return;
+    }
     pending_weapon_kit_queue_.clear();
     pending_kit_name_ = preset.name;
     pending_kit_granted_ = 0;
@@ -5116,7 +5183,10 @@ void Trainer::apply_saved_weapon_loadout(vise::NativeHandle ped) {
         return QueuedWeaponAcquire{key, "Weapon", 120u};
     };
 
-    pending_weapon_ = {};
+    if (!release_pending_weapon()) {
+        notify("Weapon request already pending");
+        return;
+    }
     pending_weapon_kit_queue_.clear();
     pending_kit_name_ = "Saved Loadout";
     pending_kit_granted_ = 0;
@@ -5145,7 +5215,7 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
     }
 
     while (!pending_weapon_kit_queue_.empty()) {
-        if (pending_weapon_.active) {
+        if (pending_weapon_.active || !release_pending_weapon()) {
             return;
         }
         const QueuedWeaponAcquire item = pending_weapon_kit_queue_.front();
@@ -7370,6 +7440,11 @@ std::vector<RecentVehicleEntry> Trainer::recent_vehicle_spawns() const {
 void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
     unsubscribe_custom_anim_events();
+    park_live_async_tasks();
+    if (inv_.ready()) {
+        scarlett::poll_retired_async_tasks(inv_);
+        flush_deferred_outfit_collections();
+    }
     hover_preview_.shutdown(inv_);
     freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
@@ -7390,7 +7465,9 @@ void Trainer::shutdown_restore() {
     if (!inv_.ready()) {
         ext.clear_all();
         pending_spawn_ = {};
-        pending_weapon_ = {};
+        if (release_pending_weapon()) {
+            pending_weapon_ = {};
+        }
         pending_tp_ = {};
         nitrous_ = {};
         noclip_target_ = {};
@@ -7474,7 +7551,9 @@ void Trainer::shutdown_restore() {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_spawn_.model_hash);
         pending_spawn_ = {};
     }
-    pending_weapon_ = {};
+    if (release_pending_weapon()) {
+        pending_weapon_ = {};
+    }
     if (pending_tp_.active) {
         if (pending_tp_.load_scene_started || inv_.call<bool>(natives::hash::IS_LOAD_SCENE_ACTIVE)) {
             inv_.call<void>(natives::hash::LOAD_SCENE_STOP);
@@ -16961,6 +17040,9 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
     pending_obj_spawn_.poll_timer_sec += dt;
 
     auto abort_obj = [&](const std::string& msg, bool spawned = false) {
+        if (!scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task)) {
+            return;
+        }
         const bool from_set = pending_obj_spawn_.rotation.has_value();
         if (pending_obj_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_obj_spawn_.model_hash);
@@ -17574,6 +17656,9 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
     pending_ped_morph_.poll_timer_sec += dt;
 
     auto abort_morph = [&](const std::string& msg, bool cleanup_pending_ped = false) {
+        if (!scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task)) {
+            return;
+        }
         if (cleanup_pending_ped && pending_ped_morph_.new_ped.valid()) {
             const auto active_now = get_player_ped();
             if (!handles_equal(pending_ped_morph_.new_ped, active_now) &&
@@ -18159,6 +18244,9 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
     pending_bg_spawn_.poll_timer_sec += dt;
 
     auto abort_spawn = [&](const std::string& msg) {
+        if (!scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task)) {
+            return;
+        }
         if (pending_bg_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_bg_spawn_.model_hash);
         }
@@ -19626,7 +19714,9 @@ void Trainer::equip_wardrobe_item(uint32_t item_hash, const std::string& label, 
         const uint64_t pair = natives::pack_outfit_item_pair(item_hash, variant_hash);
         const bool inserted = inv_.call<bool>(natives::hash::INSERT_OUTFIT_COLLECTION_ITEM, coll, pair);
         bool applied = false;
+        bool force_applied = false;
         if (inserted) {
+            force_applied = true;
             applied = inv_.call<bool>(
                 natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL,
                 coll, uint64_t{0}, ped, uint64_t{0}, uint64_t{0}, uint32_t{0});
@@ -19636,7 +19726,11 @@ void Trainer::equip_wardrobe_item(uint32_t item_hash, const std::string& label, 
                     coll, uint64_t{0}, ped, uint32_t{0});
             }
         }
-        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+        if (force_applied) {
+            defer_outfit_collection_release(coll);
+        } else {
+            inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+        }
         notify(applied ? ("Equipped " + resolved) : ("Item incompatible with ped: " + resolved));
     });
 }
@@ -19657,13 +19751,19 @@ void Trainer::remove_wardrobe_item(uint32_t item_hash, const std::string& label)
         inv_.call<void>(natives::hash::REMOVE_OUTFIT_KIT_FROM_PED, ped, item_hash);
         const uint32_t coll = inv_.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
         if (natives::is_valid_outfit_collection(coll)) {
+            bool force_applied = false;
             if (inv_.call<bool>(natives::hash::COPY_PED_OUTFIT_TO_COLLECTION, ped, coll) &&
                 inv_.call<bool>(natives::hash::REMOVE_OUTFIT_COLLECTION_ITEM, coll, item_hash)) {
+                force_applied = true;
                 (void)inv_.call<bool>(
                     natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL,
                     coll, uint64_t{0}, ped, uint64_t{0}, uint64_t{0}, uint32_t{0});
             }
-            inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+            if (force_applied) {
+                defer_outfit_collection_release(coll);
+            } else {
+                inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+            }
         }
         notify("Removed " + resolved);
     });
@@ -21573,7 +21673,11 @@ void Trainer::request_custom_anim_playback(const std::string& dict_input,
             opts,
             [this](uint32_t dh) { return inv_.call<bool>(natives::hash::DOES_ANIM_DICT_EXIST, dh); },
             [this](uint32_t dh) { inv_.call<void>(natives::hash::REQUEST_ANIM_DICT, dh); },
-            [this](uint32_t dh) { inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh); });
+            [this](uint32_t dh) { inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh); },
+            [this, ped](anims::AnimRequestState& st) {
+                const vise::NativeHandle playing_ped = st.ped.valid() ? st.ped : ped;
+                anims::stop_active_animation(inv_, playing_ped, st);
+            });
         if (outcome == anims::AnimTickOutcome::DictMissing) {
             notify("Anim dict not found in 1.0.2.1: " + format_hash32(dict_hash));
             return;
@@ -21617,7 +21721,10 @@ void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
         [this, ped](uint32_t dh, uint32_t ch) {
             return inv_.call<bool>(natives::hash::IS_ENTITY_PLAYING_ANIM, ped, dh, ch, int32_t{1});
         },
-        remove_dict);
+        remove_dict,
+        [this, ped](anims::AnimRequestState& st) {
+            anims::stop_active_animation(inv_, st.ped.valid() ? st.ped : ped, st);
+        });
 
     if (outcome == anims::AnimTickOutcome::StartedPlaying) {
         {

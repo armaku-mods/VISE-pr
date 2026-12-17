@@ -197,41 +197,21 @@ bool HoverPreview::restore_appearance(const natives::Invoker& inv) {
 }
 
 void HoverPreview::defer_collection_release(const natives::Invoker& inv, uint32_t handle) {
-    if (!natives::is_valid_outfit_collection(handle)) {
-        return;
-    }
-    if (deferred_collections_.size() >= kMaxDeferredOutfitCollections) {
-        const uint32_t oldest = deferred_collections_.front().handle;
-        deferred_collections_.erase(deferred_collections_.begin());
-        if (natives::is_valid_outfit_collection(oldest)) {
-            inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, oldest);
-        }
-    }
-    deferred_collections_.push_back(DeferredOutfitCollection{handle, kOutfitCollectionReleaseDelay});
+    enqueue_deferred_outfit_collection(deferred_collections_, handle, [&](uint32_t ready) {
+        inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
 }
 
 void HoverPreview::poll_deferred_collections(const natives::Invoker& inv, double dt) {
-    const double step = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
-    for (auto it = deferred_collections_.begin(); it != deferred_collections_.end();) {
-        it->remaining_seconds -= step;
-        if (it->remaining_seconds <= 0.0) {
-            if (natives::is_valid_outfit_collection(it->handle)) {
-                inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, it->handle);
-            }
-            it = deferred_collections_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    poll_deferred_outfit_collections(deferred_collections_, dt, [&](uint32_t ready) {
+        inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
 }
 
 void HoverPreview::flush_deferred_collections(const natives::Invoker& inv) {
-    for (const DeferredOutfitCollection& entry : deferred_collections_) {
-        if (natives::is_valid_outfit_collection(entry.handle)) {
-            inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, entry.handle);
-        }
-    }
-    deferred_collections_.clear();
+    flush_deferred_outfit_collections(deferred_collections_, [&](uint32_t ready) {
+        inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
 }
 
 void HoverPreview::release_appearance(const natives::Invoker& inv) {
@@ -462,6 +442,7 @@ void HoverPreview::shutdown(const natives::Invoker& inv) {
     (void)restore_appearance(inv);
     release_appearance(inv);
     flush_deferred_collections(inv);
+    (void)scarlett::retire_async_entity_task(task_);
 }
 
 } // namespace vise_menu

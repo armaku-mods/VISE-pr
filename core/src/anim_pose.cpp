@@ -82,6 +82,14 @@ std::uint32_t channel_index(std::uint16_t raw) noexcept
     return static_cast<std::uint32_t>(raw & 0x7FFFu);
 }
 
+bool channel_is_sentinel(const float* frame, std::uint32_t index) noexcept
+{
+    std::uint32_t bits[4]{};
+    std::memcpy(bits, frame + index, sizeof(bits));
+    return bits[0] == 0xFFFFFFFFu && bits[1] == 0xFFFFFFFFu && bits[2] == 0xFFFFFFFFu &&
+           bits[3] == 0xFFFFFFFFu;
+}
+
 bool float4_in_range(std::uint32_t index, std::size_t frame_floats) noexcept
 {
     return static_cast<std::size_t>(index) + 4u <= frame_floats;
@@ -360,13 +368,15 @@ std::uint64_t AnimPoseManager::generation() const noexcept
 }
 
 bool AnimPoseManager::apply_to_frame(float* frame, std::size_t frame_floats, const ChannelRecord* records,
-                                     std::size_t count, std::uint64_t ped) const noexcept
+                                     std::size_t count, std::uint64_t ped,
+                                     bool skip_shared_standin) const noexcept
 {
-    return apply_to_frame(frame, frame_floats, records, count, ped, Clock::now());
+    return apply_to_frame(frame, frame_floats, records, count, ped, Clock::now(), skip_shared_standin);
 }
 
 bool AnimPoseManager::apply_to_frame(float* frame, std::size_t frame_floats, const ChannelRecord* records,
-                                     std::size_t count, std::uint64_t ped, Clock::time_point now) const noexcept
+                                     std::size_t count, std::uint64_t ped, Clock::time_point now,
+                                     bool skip_shared_standin) const noexcept
 {
     if (ped == 0u) {
         return false;
@@ -395,10 +405,11 @@ bool AnimPoseManager::apply_to_frame(float* frame, std::size_t frame_floats, con
                 continue;
             }
             const ChannelRecord& record = records[bone.bone];
-            if (bone.write_rotation && !float4_in_range(channel_index(record.rotation), frame_floats)) {
+            if (bone.write_rotation && (!skip_shared_standin || (record.rotation & 0x8000u) == 0u) &&
+                !float4_in_range(channel_index(record.rotation), frame_floats)) {
                 return false;
             }
-            if (bone.write_translation &&
+            if (bone.write_translation && (!skip_shared_standin || (record.translation & 0x8000u) == 0u) &&
                 !float4_in_range(channel_index(record.translation), frame_floats)) {
                 return false;
             }
@@ -414,12 +425,17 @@ bool AnimPoseManager::apply_to_frame(float* frame, std::size_t frame_floats, con
                 continue;
             }
             const ChannelRecord& record = records[bone.bone];
-            if (bone.write_rotation) {
-                blend_rotation(frame, channel_index(record.rotation), bone.rotation, pose.blend, pose.weight);
+            if (bone.write_rotation && (!skip_shared_standin || (record.rotation & 0x8000u) == 0u)) {
+                const std::uint32_t idx = channel_index(record.rotation);
+                if (!skip_shared_standin || !channel_is_sentinel(frame, idx)) {
+                    blend_rotation(frame, idx, bone.rotation, pose.blend, pose.weight);
+                }
             }
-            if (bone.write_translation) {
-                blend_translation(frame, channel_index(record.translation), bone.translation, pose.blend,
-                                  pose.weight);
+            if (bone.write_translation && (!skip_shared_standin || (record.translation & 0x8000u) == 0u)) {
+                const std::uint32_t idx = channel_index(record.translation);
+                if (!skip_shared_standin || !channel_is_sentinel(frame, idx)) {
+                    blend_translation(frame, idx, bone.translation, pose.blend, pose.weight);
+                }
             }
         }
     }

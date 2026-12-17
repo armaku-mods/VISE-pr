@@ -1,3 +1,4 @@
+#include "focus_gate.hpp"
 #include "menu_ext.hpp"
 #include "mnk_config.hpp"
 #include "mnk_mapper.hpp"
@@ -1473,6 +1474,80 @@ void test_menu_ext_calls_survive_a_throwing_table() {
     EXPECT(!vise_mnk::menu_ext_reports_open(&table));
 }
 
+void test_focus_loss_preserves_mouse_look_and_gates_raw_capture() {
+    using vise_mnk::decide_focus_gate;
+    using vise_mnk::FocusGateInput;
+    using vise_mnk::kRawMouseInputSink;
+
+    FocusGateInput in{};
+    in.enabled = true;
+    in.focused = true;
+    in.physical_pad = false;
+    in.menu_open = false;
+    in.mouse_look_desired = true;
+
+    const auto locked = decide_focus_gate(in);
+    EXPECT(!locked.clear_mouse_look_desired);
+    EXPECT(locked.mouse_look_active);
+    EXPECT(locked.clip_cursor);
+    EXPECT(locked.raw_mouse_capture);
+    EXPECT(locked.raw_mouse_flags == kRawMouseInputSink);
+
+    // Alt-Tab: sticky look stays latched, but look, clip, and raw capture drop.
+    in.focused = false;
+    const auto unfocused = decide_focus_gate(in);
+    EXPECT(!unfocused.clear_mouse_look_desired);
+    EXPECT(!unfocused.mouse_look_active);
+    EXPECT(!unfocused.clip_cursor);
+    EXPECT(!unfocused.raw_mouse_capture);
+    EXPECT(unfocused.raw_mouse_flags == 0u);
+
+    // Refocus resumes the same sticky look and registers raw capture again.
+    in.focused = true;
+    const auto refocused = decide_focus_gate(in);
+    EXPECT(!refocused.clear_mouse_look_desired);
+    EXPECT(refocused.mouse_look_active);
+    EXPECT(refocused.clip_cursor);
+    EXPECT(refocused.raw_mouse_capture);
+    EXPECT(refocused.raw_mouse_flags == kRawMouseInputSink);
+
+    // Menu open while focused keeps the latch and raw capture, but not the clip.
+    in.menu_open = true;
+    const auto menu = decide_focus_gate(in);
+    EXPECT(!menu.clear_mouse_look_desired);
+    EXPECT(!menu.mouse_look_active);
+    EXPECT(!menu.clip_cursor);
+    EXPECT(menu.raw_mouse_capture);
+    EXPECT(menu.raw_mouse_flags == kRawMouseInputSink);
+    in.menu_open = false;
+
+    // Disable and a physical pad still clear the latch and must not sink raw input.
+    in.enabled = false;
+    const auto disabled = decide_focus_gate(in);
+    EXPECT(disabled.clear_mouse_look_desired);
+    EXPECT(!disabled.mouse_look_active);
+    EXPECT(!disabled.clip_cursor);
+    EXPECT(!disabled.raw_mouse_capture);
+    EXPECT(disabled.raw_mouse_flags == 0u);
+
+    in.enabled = true;
+    in.physical_pad = true;
+    const auto pad = decide_focus_gate(in);
+    EXPECT(pad.clear_mouse_look_desired);
+    EXPECT(!pad.mouse_look_active);
+    EXPECT(!pad.raw_mouse_capture);
+    EXPECT(pad.raw_mouse_flags == 0u);
+
+    // Unfocused and inactive together never advertise INPUTSINK.
+    in.focused = false;
+    in.enabled = false;
+    in.mouse_look_desired = false;
+    const auto idle = decide_focus_gate(in);
+    EXPECT(!idle.clear_mouse_look_desired);
+    EXPECT(!idle.raw_mouse_capture);
+    EXPECT(idle.raw_mouse_flags == 0u);
+}
+
 int main() {
     test_x_key_fixes_qte_and_never_fires_trigger();
     test_lmb_and_rmb_triggers();
@@ -1483,6 +1558,7 @@ int main() {
     test_2d_radial_deadzone_compensation_and_zero_drift();
     test_low_fps_smooth_decay_reversal_and_nan_safety();
     test_menu_open_unfocused_and_disabled_suppression();
+    test_focus_loss_preserves_mouse_look_and_gates_raw_capture();
     test_mouse_wheel_pulses();
     test_ini_config_parsing_serialization_and_file_roundtrip();
     test_sdl3_button_mapping_all_14_buttons();

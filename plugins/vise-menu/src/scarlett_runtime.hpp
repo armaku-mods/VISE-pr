@@ -557,6 +557,11 @@ struct AsyncEntityTask {
     int32_t submit_retries = 0;
 };
 
+// True while holder[4] is still pinned. Do not clear, assign, or pin over it.
+[[nodiscard]] inline bool async_entity_task_pinned(const AsyncEntityTask& task) noexcept {
+    return task.active && task.strong_handle != 0u;
+}
+
 [[nodiscard]] bool async_task_spawner_ready() noexcept;
 [[nodiscard]] int32_t current_game_tls_slot() noexcept;
 [[nodiscard]] uint32_t find_script_task_token(uint64_t type_hash) noexcept;
@@ -666,12 +671,20 @@ enum class GiveItemFit : uint64_t {
 
 // Non-blocking per-tick poller for an active AsyncEntityTask.
 // Returns:
-//   0  -> still running (call again next tick)
+//   0  -> still running, including a saturated task whose pin is still live
 //   1  -> finished cleanly (task unpinned; out_handle populated for entity tasks)
-//  -1  -> failed, refused (out_refused = true), or timed out (timed-out running tasks stay pinned to avoid heap corruption)
+//  -1  -> failed or refused after unpin (out_refused = true when the task reached a terminal error)
+// A running task is never deactivated and its holder is never cleared until status >= 5 and unpin succeeds.
 [[nodiscard]] int poll_async_entity_task(AsyncEntityTask& task,
                                          vise::NativeHandle& out_handle,
                                          bool& out_refused) noexcept;
+
+// Moves a still-pinned task into a process-lifetime drain so its holder is not reused or freed.
+// Unpinned tasks are cleared. Returns false only when the drain is full and the pin must stay put.
+[[nodiscard]] bool retire_async_entity_task(AsyncEntityTask& task) noexcept;
+
+// Polls retired tasks. Deletes an entity that resolves after cancel or timeout.
+void poll_retired_async_tasks(const natives::Invoker& inv) noexcept;
 
 // ---------------------------------------------------------------------------
 // Story Character Inventory Wardrobe (Jason / Lucia)

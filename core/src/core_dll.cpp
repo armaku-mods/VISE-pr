@@ -40,6 +40,7 @@
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
 #include <vise/script_tick_scheduler.hpp>
+#include <vise/anim_pose.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
@@ -72,6 +73,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -776,6 +778,38 @@ void log_runtime_fault(std::string_view prefix,
                        const vise::core::FaultReport& report) noexcept;
 void log_runtime_info(std::string_view message) noexcept;
 void log_runtime_message(vise_log_level_t level, std::string_view message) noexcept;
+
+// Severe frame only (> one 60 Hz frame). At most one line per 10 s.
+// Caller holds g_core_dispatch_mutex, which serializes the rate-limit clock.
+void note_perf_hitch(const vise::offline::Core& core) noexcept
+{
+    try {
+        const vise::PerfBudgetTracker::Snapshot snap = core.perf_budget();
+        if (snap.last_frame_us <= vise::PerfBudgetTracker::severe_hitch_us)
+            return;
+
+        static std::chrono::steady_clock::time_point last_log{};
+        const auto now = std::chrono::steady_clock::now();
+        if (last_log.time_since_epoch().count() != 0 &&
+            now - last_log < std::chrono::seconds(10))
+            return;
+
+        char line[vise::PerfBudgetTracker::diag_capacity + 32]{};
+        int wrote = 0;
+        if (snap.last_hitch[0] != '\0')
+            wrote = std::snprintf(line, sizeof(line), "perf hitch: %s", snap.last_hitch);
+        else
+            wrote = std::snprintf(line, sizeof(line), "perf hitch: severe %lluus",
+                                  static_cast<unsigned long long>(snap.last_frame_us));
+        if (wrote <= 0)
+            return;
+        last_log = now;
+        const auto level = snap.frame_severe_count > 0u ? VISE_LOG_WARN : VISE_LOG_INFO;
+        log_runtime_message(level, std::string_view(line));
+    } catch (...) {
+    }
+}
+
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 void note_vicehook_overlay_draw_skipped() noexcept
 {
@@ -2112,6 +2146,364 @@ struct SpawnInterceptHooks {
     }
 };
 
+using PoseFkFn = void (*)(void* state, float* frame, const vise::ChannelRecord* records);
+using PedFromHandleFn = void* (*)(const uint64_t* handle_16b);
+using PedSkeletonOfFn = void* (*)(void* ped);
+
+struct AnimPoseHookState {
+    vise::core::JumpHook hook;
+    std::atomic<void*> original{nullptr};
+    std::atomic<bool> disabled{false};
+    std::atomic<bool> has_overrides{false};
+    vise::AnimPoseManager manager{};
+};
+
+// Never freed after hook installation so any FK worker exiting the detour stays valid.
+std::atomic<AnimPoseHookState*> g_anim_pose_hook{nullptr};
+
+struct PoseFkApplyCtx {
+    AnimPoseHookState* bridge = nullptr;
+    void* state = nullptr;
+    float* frame = nullptr;
+    const vise::ChannelRecord* records = nullptr;
+};
+
+void pose_fk_apply_thunk(void* raw)
+{
+    auto& ctx = *static_cast<PoseFkApplyCtx*>(raw);
+    const auto state_addr = reinterpret_cast<uint64_t>(ctx.state);
+    if (!ctx.bridge->manager.acquire().contains_ped(state_addr))
+        return;
+
+    // Sum per-group bone counts from pose_state (+0x14 group count, +0x18 group ptrs, group+0x6C u16 count).
+    uint32_t group_count = 0u;
+    std::memcpy(&group_count, static_cast<const uint8_t*>(ctx.state) + 0x14u, sizeof(group_count));
+    if (group_count == 0u || group_count > 64u)
+        return;
+
+    std::size_t bone_count = 0u;
+    const auto* group_ptrs =
+        reinterpret_cast<const uintptr_t*>(static_cast<const uint8_t*>(ctx.state) + 0x18u);
+    for (uint32_t g = 0u; g < group_count; ++g) {
+        const uintptr_t group = group_ptrs[g];
+        if (group < 0x10000u)
+            return;
+        uint16_t count = 0u;
+        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + 0x6Cu, sizeof(count));
+        bone_count += count;
+        if (bone_count > 4096u)
+            return;
+    }
+    if (bone_count == 0u)
+        return;
+
+    // Compute a safe float span upper bound from non-shared channel records.
+    std::size_t frame_floats = 0u;
+    for (std::size_t i = 0u; i < bone_count; ++i) {
+        const vise::ChannelRecord& rec = ctx.records[i];
+        if ((rec.rotation & 0x8000u) == 0u) {
+            const std::size_t end = static_cast<std::size_t>(rec.rotation & 0x7FFFu) + 4u;
+            if (end > frame_floats && end <= 65536u)
+                frame_floats = end;
+        }
+        if ((rec.translation & 0x8000u) == 0u) {
+            const std::size_t end = static_cast<std::size_t>(rec.translation & 0x7FFFu) + 4u;
+            if (end > frame_floats && end <= 65536u)
+                frame_floats = end;
+        }
+    }
+    if (frame_floats == 0u)
+        return;
+
+    (void)ctx.bridge->manager.apply_to_frame(ctx.frame, frame_floats, ctx.records, bone_count,
+                                             state_addr, /*skip_shared_standin=*/true);
+}
+
+void pose_fk_detour(void* state, float* frame, const vise::ChannelRecord* records)
+{
+    auto* const bridge = g_anim_pose_hook.load(std::memory_order_acquire);
+    if (!bridge)
+        return;
+    auto* const original = reinterpret_cast<PoseFkFn>(bridge->original.load(std::memory_order_acquire));
+    if (!original)
+        return;
+    if (!bridge->disabled.load(std::memory_order_acquire) &&
+        bridge->has_overrides.load(std::memory_order_acquire) &&
+        state != nullptr && frame != nullptr && records != nullptr) {
+        PoseFkApplyCtx ctx{bridge, state, frame, records};
+        const auto fault = vise::core::invoke_guarded(&pose_fk_apply_thunk, &ctx);
+        if (fault.faulted) {
+            bridge->disabled.store(true, std::memory_order_release);
+            log_runtime_fault("anim pose FK detour faulted; disabled: ", state, fault);
+        }
+    }
+    original(state, frame, records);
+}
+
+struct AnimPoseBridge {
+    static constexpr uint32_t kPedSkeletonOfRva = 0x04E258A0u;
+    static constexpr uint32_t kPedFromHandleRva = 0x0526E340u;
+    static constexpr std::array<uint8_t, 16> kPedSkeletonPrologue = {
+        0x56u, 0x48u, 0x83u, 0xECu, 0x20u, 0x48u, 0x89u, 0xCEu,
+        0xE8u, 0x43u, 0x00u, 0x00u, 0x00u, 0x48u, 0x85u, 0xC0u,
+    };
+
+    struct PedResolveCtx {
+        PedFromHandleFn ped_from_handle = nullptr;
+        PedSkeletonOfFn ped_skeleton_of = nullptr;
+        uint64_t ped_id = 0u;
+        uint64_t out_state = 0u;
+    };
+
+    static void resolve_pose_state_thunk(void* raw)
+    {
+        auto& ctx = *static_cast<PedResolveCtx*>(raw);
+        void* ped_ptr = nullptr;
+        if (ctx.ped_from_handle) {
+            const uint64_t handle[2] = {ctx.ped_id, 0u};
+            ped_ptr = ctx.ped_from_handle(handle);
+        }
+        if (!ped_ptr && ctx.ped_id >= 0x100000000ULL &&
+            is_readable_addr(static_cast<uintptr_t>(ctx.ped_id), 0x100u)) {
+            ped_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx.ped_id));
+        }
+        if (!ped_ptr || !ctx.ped_skeleton_of)
+            return;
+        void* const state = ctx.ped_skeleton_of(ped_ptr);
+        if (state && is_readable_addr(reinterpret_cast<uintptr_t>(state), 0x200u))
+            ctx.out_state = reinterpret_cast<uint64_t>(state);
+    }
+
+    struct OwnerPedEntry {
+        uint64_t owner = 0u;
+        uint64_t ped_key = 0u;
+        uint64_t state_addr = 0u;
+        float weight = 1.0f;
+        vise::PoseBlend blend = vise::PoseBlend::replace;
+        int64_t ttl_ms = 0;
+        std::vector<vise::BoneOverride> bones;
+    };
+
+    void* fk_target = nullptr;
+    PedFromHandleFn ped_from_handle = nullptr;
+    PedSkeletonOfFn ped_skeleton_of = nullptr;
+    AnimPoseHookState* hook_state = nullptr;
+    std::mutex mutex{};
+    std::vector<OwnerPedEntry> entries{};
+    vise_anim_pose_api_v1 api_table{};
+
+    AnimPoseBridge() noexcept
+    {
+        api_table.size = static_cast<uint32_t>(sizeof(vise_anim_pose_api_v1));
+        api_table.reserved = 0u;
+        api_table.ctx = this;
+        api_table.set_override = &AnimPoseBridge::c_set_override;
+        api_table.clear_ped = &AnimPoseBridge::c_clear_ped;
+        api_table.clear_owner = &AnimPoseBridge::c_clear_owner;
+        api_table.is_hook_active = &AnimPoseBridge::c_is_hook_active;
+    }
+
+    void locate(uint64_t image_base, uint32_t image_size) noexcept
+    {
+        const auto verified = [=](uintptr_t address, std::span<const uint8_t> prologue) -> void* {
+            if (!is_exec_in_image_bounds(address, image_base, image_size) ||
+                prologue.size() > image_base + image_size - address ||
+                !is_readable_addr(address, prologue.size())) {
+                return nullptr;
+            }
+            auto* const code = reinterpret_cast<void*>(address);
+            return std::memcmp(code, prologue.data(), prologue.size()) == 0 ? code : nullptr;
+        };
+        fk_target = verified(image_base + vise::kPoseFkRva,
+                             std::span<const uint8_t>(vise::kPoseFkPrologue, vise::kPoseFkPrologueSize));
+        ped_from_handle = reinterpret_cast<PedFromHandleFn>(
+            verified(image_base + kPedFromHandleRva, vise::core::clothing_ped_from_handle_prologue_1_0_2_1));
+        ped_skeleton_of = reinterpret_cast<PedSkeletonOfFn>(
+            verified(image_base + kPedSkeletonOfRva, kPedSkeletonPrologue));
+    }
+
+    [[nodiscard]] bool ready() const noexcept
+    {
+        return fk_target != nullptr && ped_from_handle != nullptr && ped_skeleton_of != nullptr;
+    }
+
+    [[nodiscard]] bool ensure_installed_locked() noexcept
+    {
+        if (hook_state != nullptr)
+            return !hook_state->disabled.load(std::memory_order_acquire);
+        if (!ready())
+            return false;
+        auto state = std::unique_ptr<AnimPoseHookState>(new (std::nothrow) AnimPoseHookState());
+        if (!state)
+            return false;
+        auto* const prev = g_anim_pose_hook.exchange(state.get(), std::memory_order_acq_rel);
+        std::string err;
+        // First 6 bytes of 0x04DA5740 are push r15; push r14; push r13 (position-independent).
+        if (!state->hook.install(
+                fk_target, reinterpret_cast<void*>(&pose_fk_detour),
+                std::span<const uint8_t>(vise::kPoseFkPrologue, vise::kPoseFkPrologueSize),
+                6u, std::nullopt, &err, &state->original)) {
+            g_anim_pose_hook.store(prev, std::memory_order_release);
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("anim pose FK hook install failed: ") + err);
+            return false;
+        }
+        hook_state = state.release();
+        log_runtime_info("anim pose FK hook installed at 0x04DA5740");
+        return true;
+    }
+
+    void sync_has_overrides_locked() noexcept
+    {
+        if (hook_state) {
+            hook_state->has_overrides.store(!entries.empty(), std::memory_order_release);
+        }
+    }
+
+    static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
+                                                  const vise_anim_pose_override_v1* ov) noexcept
+    {
+        if (!ctx || !ov || ov->size < sizeof(vise_anim_pose_override_v1) || ped == 0u || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        if (!self.ensure_installed_locked())
+            return VISE_ERR_UNAVAILABLE;
+
+        PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
+        const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
+        if (fault.faulted || rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+
+        vise::BoneOverride bone{};
+        bone.bone = ov->bone;
+        bone.write_rotation = (ov->flags & VISE_ANIM_POSE_WRITE_ROTATION) != 0u;
+        bone.write_translation = (ov->flags & VISE_ANIM_POSE_WRITE_TRANSLATION) != 0u;
+        bone.rotation = {ov->rot_x, ov->rot_y, ov->rot_z, ov->rot_w};
+        bone.translation = {ov->pos_x, ov->pos_y, ov->pos_z};
+
+        OwnerPedEntry* target_entry = nullptr;
+        for (auto& e : self.entries) {
+            if (e.owner == owner_tag && (e.ped_key == ped || e.state_addr == rctx.out_state)) {
+                e.ped_key = ped;
+                e.state_addr = rctx.out_state;
+                target_entry = &e;
+                break;
+            }
+        }
+        if (!target_entry) {
+            self.entries.push_back(OwnerPedEntry{owner_tag, ped, rctx.out_state, ov->weight,
+                                                 (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
+                                                     ? vise::PoseBlend::additive
+                                                     : vise::PoseBlend::replace,
+                                                 ov->ttl_ms, {}});
+            target_entry = &self.entries.back();
+        } else {
+            target_entry->weight = ov->weight;
+            target_entry->blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
+                                      ? vise::PoseBlend::additive
+                                      : vise::PoseBlend::replace;
+            target_entry->ttl_ms = ov->ttl_ms;
+        }
+        bool updated = false;
+        for (auto& b : target_entry->bones) {
+            if (b.bone == bone.bone) {
+                b = bone;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated)
+            target_entry->bones.push_back(bone);
+
+        vise::PoseOverrideDesc desc{};
+        desc.ped = target_entry->state_addr;
+        desc.owner = owner_tag;
+        desc.weight = target_entry->weight;
+        desc.blend = target_entry->blend;
+        desc.mask = vise::PoseMask::full;
+        desc.ttl_ms = target_entry->ttl_ms;
+        desc.bones = target_entry->bones.data();
+        desc.bone_count = target_entry->bones.size();
+        const auto st = self.hook_state->manager.set_override(desc);
+        if (st != vise::PoseStatus::ok)
+            return VISE_ERR_INVALID_ARG;
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_clear_ped(void* ctx, uint64_t ped) noexcept
+    {
+        if (!ctx || ped == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        uint64_t state_addr = 0u;
+        if (self.ready()) {
+            PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
+            const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
+            if (!fault.faulted)
+                state_addr = rctx.out_state;
+        }
+        for (auto it = self.entries.begin(); it != self.entries.end();) {
+            if (it->ped_key == ped || (state_addr != 0u && it->state_addr == state_addr)) {
+                if (self.hook_state)
+                    (void)self.hook_state->manager.clear_ped(it->state_addr);
+                it = self.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (self.hook_state && state_addr != 0u)
+            (void)self.hook_state->manager.clear_ped(state_addr);
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_clear_owner(void* ctx, uint64_t owner_tag) noexcept
+    {
+        if (!ctx || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        for (auto it = self.entries.begin(); it != self.entries.end();) {
+            if (it->owner == owner_tag)
+                it = self.entries.erase(it);
+            else
+                ++it;
+        }
+        if (self.hook_state)
+            (void)self.hook_state->manager.clear_owner(owner_tag);
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static int32_t VISE_CALL c_is_hook_active(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0;
+        const auto& self = *static_cast<const AnimPoseBridge*>(ctx);
+        if (!self.ready())
+            return 0;
+        if (self.hook_state && self.hook_state->disabled.load(std::memory_order_acquire))
+            return 0;
+        return 1;
+    }
+
+    const vise_anim_pose_api_v1* api() const noexcept { return &api_table; }
+
+    ~AnimPoseBridge() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        entries.clear();
+        if (hook_state) {
+            hook_state->has_overrides.store(false, std::memory_order_release);
+            hook_state->disabled.store(true, std::memory_order_release);
+            (void)hook_state->hook.uninstall();
+        }
+    }
+};
+
 struct ScriptThreadProbeContext {
     void* script_thread = nullptr;
     uint64_t img_base = 0u;
@@ -2659,6 +3051,7 @@ void script_tick_detour(void* script_thread)
                                     if (g_script_bridge.story)
                                         g_script_bridge.story->sample_mission_flag();
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
+                                    note_perf_hitch(*g_script_bridge.core);
                                     replay_held_story_saves();
                                     vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
@@ -4383,6 +4776,7 @@ private:
             TimecycleUpdateHook* timecycle_hook_state = nullptr;
             TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
             SpawnInterceptHooks spawn_intercept_hooks{};
+            AnimPoseBridge anim_pose_bridge{};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -5145,6 +5539,7 @@ private:
                 spawn_intercept_hooks.locate(
                     matched_base, match->identity.image_size,
                     reinterpret_cast<uintptr_t>(vehicle_create_state.game.submit));
+                anim_pose_bridge.locate(matched_base, match->identity.image_size);
             }
 
             if (objective_text_cfg.has_value()) {
@@ -6356,6 +6751,24 @@ private:
                 }
             }
 
+            const auto luau_set_anim_pose_bridge =
+                manager.find_loaded_symbol<vise_luau_set_anim_pose_bridge_fn>(
+                    "vise_luau_set_anim_pose_bridge", "vise-luau.asi");
+            bool luau_anim_pose_bound = false;
+            if (luau_set_anim_pose_bridge != nullptr) {
+                const vise_status_t bound = luau_set_anim_pose_bridge(anim_pose_bridge.api());
+                if (bound == VISE_OK) {
+                    luau_anim_pose_bound = true;
+                    log(VISE_LOG_INFO,
+                        std::string("Luau anim pose FK bridge bound (ready=") +
+                            (anim_pose_bridge.ready() ? "yes" : "no") + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("Luau anim pose FK bridge refused (status=") +
+                            vise_status_name(bound) + ")");
+                }
+            }
+
             std::filesystem::path scripts_dir =
                 root_path / utf8_to_path(config.scripts_dir);
             if (!scripts_dir.is_absolute()) {
@@ -6636,6 +7049,7 @@ private:
                 [&core](double dt_seconds, uint64_t ticks) {
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     (void)core.dispatch(dt_seconds);
+                    note_perf_hitch(core);
                     g_tick_count.store(ticks, std::memory_order_relaxed);
                 },
                 publish_plugin_counts, [&] {
@@ -6706,6 +7120,10 @@ private:
             if (overlay_installed)
                 log(VISE_LOG_INFO, "DX12 ImGui overlay uninstalled");
 #endif
+            if (luau_anim_pose_bound && luau_set_anim_pose_bridge != nullptr) {
+                (void)luau_set_anim_pose_bridge(nullptr);
+                luau_anim_pose_bound = false;
+            }
             if (luau_spawn_bound && luau_set_spawn_bridge != nullptr) {
                 (void)luau_set_spawn_bridge(nullptr);
                 luau_spawn_bound = false;

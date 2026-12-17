@@ -8571,10 +8571,20 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
             CHECK(scarlett::poll_async_entity_task(zero_item_task, polled, refused) == 1);
             CHECK(!zero_item_task.active);
 
+            scarlett::AsyncEntityTask unpinned_entity_task{};
+            unpinned_entity_task.active = true;
+            unpinned_entity_task.strong_handle = 0u;
+            CHECK(scarlett::poll_async_entity_task(unpinned_entity_task, polled, refused) == -1);
+            CHECK(!unpinned_entity_task.active);
+
+            // Pinned tasks must keep active=true offline rather than dropping a live pin.
             scarlett::AsyncEntityTask active_entity_task{};
             active_entity_task.active = true;
             active_entity_task.strong_handle = 0x10u;
-            CHECK(scarlett::poll_async_entity_task(active_entity_task, polled, refused) == -1);
+            CHECK(scarlett::poll_async_entity_task(active_entity_task, polled, refused) == 0);
+            CHECK(active_entity_task.active);
+            CHECK(scarlett::async_entity_task_pinned(active_entity_task));
+            CHECK(scarlett::retire_async_entity_task(active_entity_task));
             CHECK(!active_entity_task.active);
 
             // Offline ped morph aborts cleanly with exact diagnostic reason (no_img_base)

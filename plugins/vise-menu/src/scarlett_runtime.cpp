@@ -1065,6 +1065,9 @@ uintptr_t seh_call_program_getter(uintptr_t fn_addr, uintptr_t ctx) noexcept {
 }
 
 bool seh_pin_task(uintptr_t base, uint64_t holder[4], uintptr_t task) noexcept {
+    if (holder == nullptr || holder[0] != 0u) {
+        return false;
+    }
     std::memset(holder, 0, sizeof(uint64_t) * 4u);
 #if defined(_MSC_VER)
     __try {
@@ -1086,6 +1089,7 @@ bool seh_unpin_task(uintptr_t base, uint64_t holder[4]) noexcept {
 #endif
         const auto unpin_fn = reinterpret_cast<void (*)(void*, void*)>(base + kRvaTaskUnpin);
         unpin_fn(holder, nullptr);
+        std::memset(holder, 0, sizeof(uint64_t) * 4u);
         return true;
 #if defined(_MSC_VER)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3820,6 +3824,10 @@ bool submit_vehicle_create_task(const natives::Invoker& inv,
                                 float heading_rad,
                                 AsyncEntityTask& out_task,
                                 std::string* out_reason) noexcept {
+    if (async_entity_task_pinned(out_task)) {
+        assign_diag_reason(out_reason, "holder_still_pinned");
+        return false;
+    }
     out_task = {};
     assign_diag_reason(out_reason, "");
     if (!inv.ready() || model == 0u || !finite_vec3(pos) || !std::isfinite(heading_rad)) {
@@ -3856,6 +3864,9 @@ bool submit_vehicle_create_task(const natives::Invoker& inv,
 bool submit_weapon_object_task(const natives::Invoker& inv, uint32_t key,
                                vise::Vec3 pos, float heading_rad,
                                AsyncEntityTask& out_task) noexcept {
+    if (async_entity_task_pinned(out_task)) {
+        return false;
+    }
     out_task = {};
     if (!inv.ready() || key == 0u || !finite_vec3(pos) || !std::isfinite(heading_rad) ||
         !async_task_spawner_ready()) {
@@ -3887,6 +3898,10 @@ bool submit_ped_create_task(const natives::Invoker& inv,
                             float heading_rad,
                             AsyncEntityTask& out_task,
                             std::string* out_reason) noexcept {
+    if (async_entity_task_pinned(out_task)) {
+        assign_diag_reason(out_reason, "holder_still_pinned");
+        return false;
+    }
     out_task = {};
     assign_diag_reason(out_reason, "");
     if (!inv.ready()) {
@@ -3947,6 +3962,10 @@ bool submit_object_create_task(const natives::Invoker& inv,
                                uint32_t flags,
                                AsyncEntityTask& out_task,
                                std::string* out_reason) noexcept {
+    if (async_entity_task_pinned(out_task)) {
+        assign_diag_reason(out_reason, "holder_still_pinned");
+        return false;
+    }
     out_task = {};
     assign_diag_reason(out_reason, "");
     if (!inv.ready()) {
@@ -4026,6 +4045,10 @@ bool submit_give_item_task_impl(const natives::Invoker& inv,
                                 uint64_t fit_cell,
                                 AsyncEntityTask& out_task,
                                 std::string* out_reason) noexcept {
+    if (async_entity_task_pinned(out_task)) {
+        assign_diag_reason(out_reason, "holder_still_pinned");
+        return false;
+    }
     out_task = {};
     assign_diag_reason(out_reason, "");
     if (!inv.ready()) {
@@ -4129,6 +4152,9 @@ int poll_async_entity_task(AsyncEntityTask& task,
 
     const uintptr_t base = game_image_base();
     if (base == 0u || !is_exec_rva(kRvaTaskUnpin)) {
+        if (task.strong_handle != 0u) {
+            return 0;
+        }
         task.active = false;
         return -1;
     }
@@ -4137,38 +4163,89 @@ int poll_async_entity_task(AsyncEntityTask& task,
     uint64_t q[8]{};
     if (at >= 0x10000u && safe_read_bytes(at, q, sizeof(q))) {
         const uint32_t status = static_cast<uint32_t>((q[2] >> 16u) & 0xFFu);
-        if (task.is_item_task) {
-            if (status >= 5u) {
-                (void)seh_unpin_task(base, task.holder);
-                task.active = false;
-                if (status == 5u) {
-                    return 1;
-                }
-                out_refused = true;
-                return -1;
+        if (status < 5u) {
+            if (task.max_frames > 0 && task.frames_polled < task.max_frames) {
+                ++task.frames_polled;
             }
-        } else {
-            if (status >= 5u) {
-                const uint64_t err = q[4];
-                const vise::NativeHandle spawned{q[5], q[6]};
-                (void)seh_unpin_task(base, task.holder);
-                task.active = false;
-                if (status != 5u || err != 0u) {
-                    out_refused = true;
-                    return -1;
-                }
-                out_handle = spawned;
-                return out_handle.valid() ? 1 : -1;
-            }
+            return 0;
         }
+        if (!seh_unpin_task(base, task.holder)) {
+            return 0;
+        }
+        task.strong_handle = 0u;
+        task.active = false;
+        if (task.is_item_task) {
+            if (status == 5u) {
+                return 1;
+            }
+            out_refused = true;
+            return -1;
+        }
+        const uint64_t err = q[4];
+        const vise::NativeHandle spawned{q[5], q[6]};
+        if (status != 5u || err != 0u) {
+            out_refused = true;
+            return -1;
+        }
+        out_handle = spawned;
+        return out_handle.valid() ? 1 : -1;
     }
 
-    if (task.max_frames > 0 && ++task.frames_polled >= task.max_frames) {
-        // Never unpin a still-running task (releasing an in-flight task corrupts the script heap).
-        task.active = false;
-        return -1;
+    // Unreadable or still running. A saturated frame budget keeps the pin and keeps polling.
+    if (task.max_frames > 0 && task.frames_polled < task.max_frames) {
+        ++task.frames_polled;
     }
     return 0;
+}
+
+namespace {
+
+constexpr std::size_t kMaxRetiredAsyncTasks = 16u;
+
+std::array<AsyncEntityTask, kMaxRetiredAsyncTasks>& retired_async_tasks() noexcept {
+    static std::array<AsyncEntityTask, kMaxRetiredAsyncTasks> tasks{};
+    return tasks;
+}
+
+} // namespace
+
+bool retire_async_entity_task(AsyncEntityTask& task) noexcept {
+    if (!async_entity_task_pinned(task)) {
+        task = {};
+        return true;
+    }
+    auto& retired = retired_async_tasks();
+    for (AsyncEntityTask& slot : retired) {
+        if (!slot.active && slot.strong_handle == 0u) {
+            slot = task;
+            task = {};
+            return true;
+        }
+    }
+    return false;
+}
+
+void poll_retired_async_tasks(const natives::Invoker& inv) noexcept {
+    if (!inv.ready()) {
+        return;
+    }
+    auto& retired = retired_async_tasks();
+    for (AsyncEntityTask& slot : retired) {
+        if (!slot.active && slot.strong_handle == 0u) {
+            continue;
+        }
+        vise::NativeHandle spawned{};
+        bool refused = false;
+        const int rc = poll_async_entity_task(slot, spawned, refused);
+        (void)refused;
+        if (slot.active) {
+            continue;
+        }
+        if (rc > 0 && spawned.valid() && inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, spawned)) {
+            inv.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, spawned);
+        }
+        slot = {};
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5124,6 +5201,10 @@ WardrobeEquipStatus equip_wardrobe_inventory_item(const natives::Invoker& inv,
                                                   bool equip_on,
                                                   AsyncEntityTask& out_give_task,
                                                   std::string* out_reason) noexcept {
+    if (async_entity_task_pinned(out_give_task)) {
+        assign_diag_reason(out_reason, "holder_still_pinned");
+        return WardrobeEquipStatus::Failed;
+    }
     out_give_task = {};
     assign_diag_reason(out_reason, "");
     if (!inv.ready() || item_hash == 0u || state.inventory_id == -1 || state.inventory_id == 0) {

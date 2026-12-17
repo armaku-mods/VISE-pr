@@ -1,3 +1,4 @@
+#include "focus_gate.hpp"
 #include "menu_ext.hpp"
 #include "mnk_config.hpp"
 #include "mnk_mapper.hpp"
@@ -356,7 +357,12 @@ void poll_thread_main(MnkRuntime* rt) {
             RAWINPUTDEVICE rid{};
             rid.usUsagePage = 0x01u; // Generic Desktop Controls
             rid.usUsage = 0x02u;     // Mouse
-            rid.dwFlags = RIDEV_INPUTSINK;
+            // Message-only hwnd is never foreground, so a focused capture needs
+            // INPUTSINK to see WM_INPUT. Callers pass false while unfocused so
+            // this flag is never registered against other apps. See focus_gate.hpp.
+            static_assert(vise_mnk::kRawMouseInputSink == RIDEV_INPUTSINK,
+                          "focus gate INPUTSINK literal drifted from WinUser.h");
+            rid.dwFlags = vise_mnk::kRawMouseInputSink;
             rid.hwndTarget = msg_hwnd;
             raw_mouse_registered = (RegisterRawInputDevices(&rid, 1u, sizeof(rid)) != FALSE);
         } else {
@@ -468,15 +474,8 @@ void poll_thread_main(MnkRuntime* rt) {
         }
         const bool focused = (fg != nullptr && fg_pid == self_pid);
 
-        // Auto-release mouse lock on disable, Alt-Tab, or physical controller plug-in so the
-        // cursor is never trapped or left stale outside active MnK gameplay.
-        if ((!cfg.enabled || !focused || physical_pad) &&
-            rt->mouse_look_desired.load(std::memory_order_acquire)) {
-            rt->mouse_look_desired.store(false, std::memory_order_release);
-            rt->menu_refresh_needed.store(true, std::memory_order_release);
-        }
-
         // F2 toggles Mouse Look Lock while game window is focused and vise-menu is closed.
+        // Runs before the focus gate so this tick's edge is visible to mouse_look_active.
         const bool f2_down = focused && !menu_open && cfg.enabled && !physical_pad && key_down(VK_F2);
         if (f2_down && !f2_was_down) {
             const bool next_lock = !rt->mouse_look_desired.load(std::memory_order_acquire);
@@ -487,9 +486,21 @@ void poll_thread_main(MnkRuntime* rt) {
         }
         f2_was_down = f2_down;
 
-        const bool mouse_look_active =
-            cfg.enabled && !physical_pad && focused && !menu_open &&
-            rt->mouse_look_desired.load(std::memory_order_acquire);
+        // Sticky mouse-look survives Alt-Tab. Disable and a physical pad still clear it.
+        // mouse_look_active / ClipCursor / raw capture are off while unfocused (focus_gate.hpp).
+        const vise_mnk::FocusGateDecision focus_gate = vise_mnk::decide_focus_gate({
+            cfg.enabled,
+            focused,
+            physical_pad,
+            menu_open,
+            rt->mouse_look_desired.load(std::memory_order_acquire),
+        });
+        if (focus_gate.clear_mouse_look_desired) {
+            rt->mouse_look_desired.store(false, std::memory_order_release);
+            rt->menu_refresh_needed.store(true, std::memory_order_release);
+        }
+
+        const bool mouse_look_active = focus_gate.mouse_look_active;
 
         RECT client_rect{};
         const bool has_client_rect = focused && get_window_client_screen_rect(fg, client_rect);
@@ -551,7 +562,7 @@ void poll_thread_main(MnkRuntime* rt) {
             }
             continue;
         }
-        set_raw_mouse_capture(true);
+        set_raw_mouse_capture(focus_gate.raw_mouse_capture);
 
         vise_mnk::MnkInputSnapshot snap{};
         snap.focused = focused;

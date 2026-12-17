@@ -1278,6 +1278,11 @@ private:
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
+    [[nodiscard]] bool release_pending_weapon();
+    void park_live_async_tasks() noexcept;
+    void defer_outfit_collection_release(uint32_t handle);
+    void poll_deferred_outfit_collections(double dt);
+    void flush_deferred_outfit_collections();
     void advance_teleport(vise::NativeHandle ped, double dt);
     void advance_object_spawn(vise::NativeHandle ped, double dt);
     void load_vehicle_and_prop_stores();
@@ -1752,6 +1757,7 @@ private:
     AsyncBodyguardSpawn pending_bg_spawn_{};
     AsyncWardrobeOp pending_wardrobe_op_{};
     HoverPreview hover_preview_;
+    std::vector<DeferredOutfitCollection> deferred_outfit_collections_{};
     HoverPreviewSelection hover_preview_selection_{}; // Protected by state_mutex_.
     PendingOutfitStrip pending_outfit_strip_{};
     PendingLiveDressCleanup pending_live_dress_cleanup_{};

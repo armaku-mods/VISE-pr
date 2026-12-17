@@ -140,10 +140,12 @@ public:
     // is left unchanged in that case. Missing peds and expired entries are
     // not errors.
     bool apply_to_frame(float* frame, std::size_t frame_floats, const ChannelRecord* records,
-                        std::size_t count, std::uint64_t ped, Clock::time_point now) const noexcept;
+                        std::size_t count, std::uint64_t ped, Clock::time_point now,
+                        bool skip_shared_standin = false) const noexcept;
 
     bool apply_to_frame(float* frame, std::size_t frame_floats, const ChannelRecord* records,
-                        std::size_t count, std::uint64_t ped) const noexcept;
+                        std::size_t count, std::uint64_t ped,
+                        bool skip_shared_standin = false) const noexcept;
 
     static PoseQuat canonicalize(PoseQuat q) noexcept;
     static PoseQuat nlerp(PoseQuat a, PoseQuat b, float t) noexcept;

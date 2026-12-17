@@ -6,6 +6,7 @@
 #include <vise/fiber_scheduler.hpp>
 #include <vise/log_history.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/perf_budget.hpp>
 
 #include <array>
 #include <atomic>
@@ -134,6 +135,9 @@ public:
     // Each dispatch uses the registration order at its start. Removals take
     // effect immediately, and new registrations begin on the next dispatch.
     vise_status_t dispatch(double dt_seconds) noexcept;
+    // Copy of the fixed-table tick budget. record/end_frame run inside dispatch
+    // and do not allocate; this copy is the only snapshot the host should log.
+    vise::PerfBudgetTracker::Snapshot perf_budget() const;
     // Live per-plugin tick timing stats accumulated across dispatch() calls.
     std::vector<PluginTickPerf> plugin_tick_perf() const;
     void reset_plugin_tick_perf() noexcept;
@@ -463,6 +467,7 @@ private:
     std::array<char, 64> target_build_{};
     std::size_t target_build_len_ = 0u;
     Plugin* active_callback_owner_ = nullptr;
+    vise::PerfBudgetTracker perf_tracker_{};
 };
 
 } // namespace vise::offline

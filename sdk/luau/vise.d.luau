@@ -8059,9 +8059,43 @@ type ViseAnimCustomAsset = {
     clips: { ViseAnimClipEntry },
 }
 
+type ViseAnimPoseQuat = {
+    x: number?,
+    y: number?,
+    z: number?,
+    w: number?,
+}
+
+type ViseAnimPoseVec3 = {
+    x: number?,
+    y: number?,
+    z: number?,
+}
+
+type ViseAnimPoseOptions = {
+    rot: ViseAnimPoseQuat?,
+    pos: ViseAnimPoseVec3?,
+    weight: number?,
+    additive: boolean?,
+    -- Milliseconds. 0 (the default) stays until clear or unload.
+    ttl: number?,
+}
+
+type ViseAnimPoseApi = {
+    -- Bone is a lowercase JOAAT32 name ("skel_r_upperarm") or a u32 hash.
+    -- Ped is a non-zero number or a hex string. False plus
+    -- "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
+    set: (ped: number | string, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
+    clear: (ped: number | string) -> (boolean, string?),
+    -- Drops every override this script published.
+    clear_all: () -> (boolean, string?),
+    is_available: () -> boolean,
+}
+
 type ViseAnimApi = {
     flags: ViseAnimFlags,
     ik_flags: ViseAnimIkFlags,
+    pose: ViseAnimPoseApi,
     hash: (value: string | number) -> number,
     dict_exists: (dict: string | number) -> boolean,
     request_dict: (dict: string | number) -> boolean,

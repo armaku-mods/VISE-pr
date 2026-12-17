@@ -1,6 +1,8 @@
+#include <vise/offline_core.hpp>
 #include <vise/perf_budget.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -256,12 +258,138 @@ bool test_concurrent_record_and_snapshot()
     CHECK(failures.load() == 0);
     const PerfBudgetTracker::Snapshot snap = tracker.snapshot();
     CHECK(snap.slot_count == 3u);
-    CHECK(snap.scopes[0].sample_count == PerfBudgetTracker::window_size);
-    CHECK(snap.scopes[0].max_us == 100u);
-    CHECK(snap.scopes[1].sample_count == PerfBudgetTracker::window_size);
-    CHECK(snap.scopes[1].avg_us == 250u);
-    CHECK(snap.scopes[2].sample_count == PerfBudgetTracker::window_size);
-    CHECK(snap.scopes[2].max_us == 50u);
+    auto lookup = [&](const char* target) -> const PerfBudgetTracker::ScopeStats* {
+        for (std::uint32_t i = 0; i < snap.slot_count; ++i) {
+            if (std::strcmp(snap.scopes[i].name, target) == 0)
+                return &snap.scopes[i];
+        }
+        return nullptr;
+    };
+    const auto* menu = lookup("vise-menu");
+    const auto* luau = lookup("vise-luau");
+    const auto* script = lookup("script:worker");
+    CHECK(menu != nullptr);
+    CHECK(luau != nullptr);
+    CHECK(script != nullptr);
+    CHECK(menu->sample_count == PerfBudgetTracker::window_size);
+    CHECK(menu->max_us == 100u);
+    CHECK(luau->sample_count == PerfBudgetTracker::window_size);
+    CHECK(luau->avg_us == 250u);
+    CHECK(script->sample_count == PerfBudgetTracker::window_size);
+    CHECK(script->max_us == 50u);
+    return true;
+}
+
+void spin_at_least(std::uint32_t us) noexcept
+{
+    const auto start = std::chrono::steady_clock::now();
+    const auto goal = std::chrono::microseconds{us};
+    while (std::chrono::steady_clock::now() - start < goal) {
+    }
+}
+
+struct ScopeTick {
+    std::uint32_t spin_us = 0;
+    std::uint32_t calls = 0;
+};
+
+void VISE_CALL scope_tick(void* user, double) noexcept
+{
+    auto* tick = static_cast<ScopeTick*>(user);
+    ++tick->calls;
+    if (tick->spin_us > 0u)
+        spin_at_least(tick->spin_us);
+}
+
+vise_status_t VISE_CALL scope_entry(const vise_host_api_v1* host, vise_plugin_info_v1* info,
+                                    const char* name, std::size_t name_len, ScopeTick* tick) noexcept
+{
+    info->size = sizeof(*info);
+    info->abi_major = VISE_ABI_MAJOR;
+    info->abi_minor = VISE_ABI_MINOR;
+    info->name = {name, name_len};
+    info->version = {"1.0.0", 5};
+    vise_handle_t handle{};
+    return host->register_tick(host->ctx, scope_tick, tick, &handle);
+}
+
+ScopeTick g_fast{};
+ScopeTick g_slow{};
+ScopeTick g_idle{};
+
+vise_status_t VISE_CALL entry_fast(const vise_host_api_v1* host, vise_plugin_info_v1* info) noexcept
+{
+    return scope_entry(host, info, "scope-fast", 10, &g_fast);
+}
+
+vise_status_t VISE_CALL entry_slow(const vise_host_api_v1* host, vise_plugin_info_v1* info) noexcept
+{
+    return scope_entry(host, info, "scope-slow", 10, &g_slow);
+}
+
+vise_status_t VISE_CALL entry_idle(const vise_host_api_v1* host, vise_plugin_info_v1* info) noexcept
+{
+    return scope_entry(host, info, "scope-idle", 10, &g_idle);
+}
+
+const vise::PerfBudgetTracker::ScopeStats* find_scope(const vise::PerfBudgetTracker::Snapshot& snap,
+                                                      const char* name)
+{
+    for (std::uint32_t i = 0; i < snap.slot_count; ++i) {
+        if (std::strcmp(snap.scopes[i].name, name) == 0)
+            return &snap.scopes[i];
+    }
+    return nullptr;
+}
+
+bool test_dispatch_populates_perf_budget()
+{
+    g_fast = ScopeTick{300u, 0u};
+    g_slow = ScopeTick{1500u, 0u};
+    g_idle = ScopeTick{0u, 0u};
+
+    vise::offline::Core core;
+    vise::offline::Core::Plugin fast(core);
+    vise::offline::Core::Plugin slow(core);
+    vise::offline::Core::Plugin idle(core);
+    CHECK(fast.start(entry_fast) == VISE_OK);
+    CHECK(slow.start(entry_slow) == VISE_OK);
+    CHECK(idle.start(entry_idle) == VISE_OK);
+
+    constexpr int k_frames = 3;
+    for (int i = 0; i < k_frames; ++i)
+        CHECK(core.dispatch(0.016) == VISE_OK);
+
+    CHECK(g_fast.calls == static_cast<std::uint32_t>(k_frames));
+    CHECK(g_slow.calls == static_cast<std::uint32_t>(k_frames));
+    CHECK(g_idle.calls == static_cast<std::uint32_t>(k_frames));
+
+    const vise::PerfBudgetTracker::Snapshot snap = core.perf_budget();
+    CHECK(snap.frames == static_cast<std::uint64_t>(k_frames));
+    CHECK(snap.slot_count >= 2u);
+    CHECK(snap.slot_count <= 3u);
+
+    const auto* fast_scope = find_scope(snap, "scope-fast");
+    const auto* slow_scope = find_scope(snap, "scope-slow");
+    CHECK(fast_scope != nullptr);
+    CHECK(slow_scope != nullptr);
+    CHECK(fast_scope->sample_count == static_cast<std::uint32_t>(k_frames));
+    CHECK(slow_scope->sample_count == static_cast<std::uint32_t>(k_frames));
+    CHECK(fast_scope->max_us >= 250u);
+    CHECK(slow_scope->max_us >= 1200u);
+    CHECK(snap.last_frame_us >= 1700u);
+
+    // A tick that returns without work is zero-cost and must not own a scope
+    // when the clock did not move. If the clock ticked on some frames, its
+    // sample count stays bounded by the number of dispatched frames.
+    if (const auto* idle_scope = find_scope(snap, "scope-idle")) {
+        CHECK(idle_scope->sample_count >= 1u);
+        CHECK(idle_scope->sample_count <= static_cast<std::uint32_t>(k_frames));
+    }
+
+    idle.stop();
+    slow.stop();
+    fast.stop();
     return true;
 }
 
@@ -282,6 +410,7 @@ int main()
         {"reset", test_reset},
         {"single_sample_percentile", test_single_sample_percentile},
         {"concurrent_record_and_snapshot", test_concurrent_record_and_snapshot},
+        {"dispatch_populates_perf_budget", test_dispatch_populates_perf_budget},
     };
 
     int failed = 0;

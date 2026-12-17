@@ -556,6 +556,62 @@ typedef struct vise_host_api_v1 {
         uint64_t *out_last_sequence);
 } vise_host_api_v1;
 
+/* Pose FK override service (not a vise_host_api_v1 slot). The Luau plugin
+ * exports vise_luau_set_anim_pose_bridge to bind or clear this table. NULL
+ * clears it. A usable table has size >= sizeof(vise_anim_pose_api_v1). */
+#define VISE_SERVICE_ANIM_POSE_V1 "vise.anim_pose.v1"
+
+/* vise_anim_pose_override_v1::flags */
+enum {
+    VISE_ANIM_POSE_WRITE_ROTATION    = 1u << 0, /* rot_x..rot_w is a quaternion */
+    VISE_ANIM_POSE_WRITE_TRANSLATION = 1u << 1, /* pos_x..pos_z */
+    VISE_ANIM_POSE_ADDITIVE          = 1u << 2  /* otherwise replace */
+};
+
+/* One bone on one ped. ttl_ms == 0 stays until clear_ped / clear_owner.
+ * A positive ttl_ms expires that many milliseconds after set_override.
+ * Callers set size to sizeof(vise_anim_pose_override_v1). */
+typedef struct vise_anim_pose_override_v1 {
+    uint32_t size;
+    uint32_t bone;   /* JOAAT32 of the lowercased bone name */
+    uint32_t flags;  /* VISE_ANIM_POSE_* */
+    float weight;    /* 0..1 */
+    float rot_x;
+    float rot_y;
+    float rot_z;
+    float rot_w;
+    float pos_x;
+    float pos_y;
+    float pos_z;
+    int64_t ttl_ms;
+} vise_anim_pose_override_v1;
+
+/* Size-tagged. A table is usable when size >= sizeof(vise_anim_pose_api_v1),
+ * ctx is non-NULL, and every function pointer below is non-NULL.
+ * owner_tag is the caller's cookie; clear_owner drops every override it set. */
+typedef struct vise_anim_pose_api_v1 {
+    uint32_t size;
+    uint32_t reserved; /* must be 0 */
+    void *ctx;
+
+    vise_status_t (VISE_CALL *set_override)(
+        void *ctx,
+        uint64_t ped,
+        uint64_t owner_tag,
+        const vise_anim_pose_override_v1 *override);
+
+    vise_status_t (VISE_CALL *clear_ped)(
+        void *ctx,
+        uint64_t ped);
+
+    vise_status_t (VISE_CALL *clear_owner)(
+        void *ctx,
+        uint64_t owner_tag);
+
+    /* 1 when the pose FK hook is installed, 0 otherwise. */
+    int32_t (VISE_CALL *is_hook_active)(void *ctx);
+} vise_anim_pose_api_v1;
+
 typedef struct vise_plugin_info_v1 {
     uint32_t size;
     uint16_t abi_major;

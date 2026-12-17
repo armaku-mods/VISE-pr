@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vise_menu::anims {
@@ -218,7 +219,7 @@ inline void release_anim_dict(AnimRequestState& st, auto&& remove_dict) {
 }
 
 template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename RemoveDictFn>
-[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick(
+[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick_impl(
     AnimRequestState& st,
     double dt_sec,
     DictLoadedFn&& is_dict_loaded,
@@ -252,10 +253,47 @@ template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename
         }
     }
     if (st.phase == AnimRequestPhase::PlaybackFailed && st.dict_requested) {
-        release_anim_dict(st, remove_dict);
         return AnimTickOutcome::PlaybackFailed;
     }
     return AnimTickOutcome::NoChange;
+}
+
+template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename RemoveDictFn>
+[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick(
+    AnimRequestState& st,
+    double dt_sec,
+    DictLoadedFn&& is_dict_loaded,
+    LaunchFn&& launch_anim,
+    PlayingFn&& is_playing,
+    RemoveDictFn&& remove_dict,
+    double timeout_sec = kAnimDictLoadTimeoutSec) {
+    const AnimTickOutcome outcome = advance_anim_request_tick_impl(
+        st, dt_sec, std::forward<DictLoadedFn>(is_dict_loaded), std::forward<LaunchFn>(launch_anim),
+        std::forward<PlayingFn>(is_playing), remove_dict, timeout_sec);
+    if (outcome == AnimTickOutcome::PlaybackFailed) {
+        release_anim_dict(st, remove_dict);
+    }
+    return outcome;
+}
+
+template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename RemoveDictFn, typename StopFn>
+[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick(
+    AnimRequestState& st,
+    double dt_sec,
+    DictLoadedFn&& is_dict_loaded,
+    LaunchFn&& launch_anim,
+    PlayingFn&& is_playing,
+    RemoveDictFn&& remove_dict,
+    StopFn&& stop_playback,
+    double timeout_sec = kAnimDictLoadTimeoutSec) {
+    const AnimTickOutcome outcome = advance_anim_request_tick_impl(
+        st, dt_sec, std::forward<DictLoadedFn>(is_dict_loaded), std::forward<LaunchFn>(launch_anim),
+        std::forward<PlayingFn>(is_playing), remove_dict, timeout_sec);
+    if (outcome == AnimTickOutcome::PlaybackFailed) {
+        stop_playback(st);
+        release_anim_dict(st, remove_dict);
+    }
+    return outcome;
 }
 
 template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn>
@@ -289,12 +327,34 @@ template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn>
     return AnimTickOutcome::NoChange;
 }
 
+template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn, typename StopFn>
+[[nodiscard]] inline AnimTickOutcome begin_anim_dict_request(
+    AnimRequestState& st,
+    uint32_t dict_hash,
+    uint32_t clip_hash,
+    std::string dict_label,
+    std::string clip_label,
+    const AnimPlaybackOptions& opts,
+    DictExistsFn&& dict_exists,
+    RequestDictFn&& request_dict,
+    RemoveDictFn&& remove_dict,
+    StopFn&& stop_playback) {
+    if (st.phase == AnimRequestPhase::WaitingPlayback || st.phase == AnimRequestPhase::Playing) {
+        stop_playback(st);
+    }
+    return begin_anim_dict_request(
+        st, dict_hash, clip_hash, std::move(dict_label), std::move(clip_label), opts,
+        std::forward<DictExistsFn>(dict_exists), std::forward<RequestDictFn>(request_dict),
+        std::forward<RemoveDictFn>(remove_dict));
+}
+
 // Live native wrapper: stops any active scripted anim + scenario and unloads requested dict.
 inline void stop_active_animation(const natives::Invoker& inv,
                                   vise::NativeHandle ped,
                                   AnimRequestState& st) noexcept {
     if (inv.ready() && ped.valid()) {
-        if ((st.phase == AnimRequestPhase::Playing || st.phase == AnimRequestPhase::WaitingPlayback) &&
+        if ((st.phase == AnimRequestPhase::Playing || st.phase == AnimRequestPhase::WaitingPlayback ||
+             st.phase == AnimRequestPhase::PlaybackFailed) &&
             st.dict_hash != 0u && st.clip_hash != 0u) {
             inv.call<void>(natives::hash::STOP_ANIM_TASK, ped, st.dict_hash, st.clip_hash, -4.0f);
             inv.call<void>(natives::hash::STOP_ENTITY_ANIM, ped, st.dict_hash, st.clip_hash, -4.0f);

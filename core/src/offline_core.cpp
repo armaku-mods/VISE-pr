@@ -1551,6 +1551,27 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
             const auto tick_start = std::chrono::steady_clock::now();
             const auto report = vise::core::invoke_guarded(invoke_tick_thunk, &invoke_ctx);
             const auto tick_end = std::chrono::steady_clock::now();
+            const auto elapsed_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(tick_end - tick_start).count();
+            // A disabled plugin returns immediately. A zero reading is that case
+            // (or a clock that did not move) and must not take a budget slot.
+            if (elapsed_us > 0) {
+                char fallback[32]{};
+                std::string_view scope;
+                const vise_plugin_info_v1& info = owner->info_;
+                if (info.name.data != nullptr && info.name.len > 0) {
+                    scope = std::string_view(info.name.data, info.name.len);
+                } else {
+                    const int wrote = std::snprintf(fallback, sizeof(fallback), "plugin#%u",
+                                                    pending[i].id);
+                    if (wrote > 0) {
+                        const auto n = static_cast<std::size_t>(wrote);
+                        scope = std::string_view(fallback, n < sizeof(fallback) ? n : sizeof(fallback) - 1);
+                    }
+                }
+                if (!scope.empty())
+                    (void)perf_tracker_.record(scope, static_cast<std::uint64_t>(elapsed_us));
+            }
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(tick_end - tick_start).count();
             if (auto* live_slot = find(pending[i]);
@@ -1634,7 +1655,13 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
     }
     in_script_tick_ = false;
     dispatching_ = false;
+    perf_tracker_.end_frame();
     return VISE_OK;
+}
+
+vise::PerfBudgetTracker::Snapshot Core::perf_budget() const
+{
+    return perf_tracker_.snapshot();
 }
 
 std::vector<Core::PluginTickPerf> Core::plugin_tick_perf() const

@@ -277,6 +277,15 @@ std::uint64_t current_thread_token() noexcept
 }
 
 std::atomic<std::uint64_t> g_next_spawn_owner_id{1u};
+std::atomic<std::uint64_t> g_next_pose_owner_id{1u};
+
+constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
+
+[[nodiscard]] bool pose_api_usable(const vise_anim_pose_api_v1* api) noexcept
+{
+    return api && api->ctx && api->size >= sizeof(vise_anim_pose_api_v1) && api->set_override &&
+           api->clear_ped && api->clear_owner && api->is_hook_active;
+}
 // 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
 std::atomic<std::uint64_t> g_next_text_owner_id{1u};
 
@@ -1242,6 +1251,7 @@ public:
         hud_handlers_.fill(LUA_NOREF);
         unload_handlers_.fill(LUA_NOREF);
         spawn_owner_id_ = g_next_spawn_owner_id.fetch_add(1u, std::memory_order_relaxed);
+        pose_owner_id_ = g_next_pose_owner_id.fetch_add(1u, std::memory_order_relaxed);
         text_owner_id_ = g_next_text_owner_id.fetch_add(1u, std::memory_order_relaxed);
         if (shared_storage) {
             storage_ = shared_storage;
@@ -1263,6 +1273,7 @@ public:
         release_spawn_entries();
         release_owned_canvases();
         release_anim_resources();
+        release_pose_overrides();
         // Sounds started while loading, by a script whose load then failed.
         vise::luau::spatial_stop_all(this);
         if (event_bus_)
@@ -1309,6 +1320,7 @@ public:
     // destructor can try once more.
     void release_owned_subtitles(bool teardown) noexcept;
     void release_anim_resources() noexcept;
+    void release_pose_overrides() noexcept;
     bool hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
     bool outside_tick() const noexcept { return loading_ || (!current_ && !in_tick_event_); }
     void release_spawn_entries() noexcept;
@@ -1487,6 +1499,11 @@ private:
     static int anim_stop(lua_State*);
     static int anim_is_playing(lua_State*);
     static int anim_list_custom(lua_State*);
+    static int anim_pose_set(lua_State*);
+    static int anim_pose_clear(lua_State*);
+    static int anim_pose_clear_all(lua_State*);
+    static int anim_pose_is_available(lua_State*);
+    static const vise_anim_pose_api_v1* pose_api(lua_State* vm);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -1825,6 +1842,7 @@ private:
         Script* owner = nullptr;
     };
     uint64_t spawn_owner_id_ = 0u;
+    uint64_t pose_owner_id_ = 0u;
     uint64_t next_spawn_token_ = 1u;
     bool in_spawn_filter_ = false;
     std::vector<std::unique_ptr<SpawnFilterEntry>> spawn_filters_;
@@ -2201,7 +2219,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "wardrobe");
 
-    lua_createtable(vm, 0, 11);
+    lua_createtable(vm, 0, 12);
     lua_pushcfunction(vm, anim_hash, "vise.anim.hash");
     lua_setfield(vm, -2, "hash");
     lua_pushcfunction(vm, anim_dict_exists, "vise.anim.dict_exists");
@@ -2220,6 +2238,17 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "is_playing");
     lua_pushcfunction(vm, anim_list_custom, "vise.anim.list_custom");
     lua_setfield(vm, -2, "list_custom");
+    lua_createtable(vm, 0, 4);
+    lua_pushcfunction(vm, anim_pose_set, "vise.anim.pose.set");
+    lua_setfield(vm, -2, "set");
+    lua_pushcfunction(vm, anim_pose_clear, "vise.anim.pose.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_pushcfunction(vm, anim_pose_clear_all, "vise.anim.pose.clear_all");
+    lua_setfield(vm, -2, "clear_all");
+    lua_pushcfunction(vm, anim_pose_is_available, "vise.anim.pose.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "pose");
     attach_anim_flag_tables(vm);
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "anim");
@@ -3936,6 +3965,197 @@ int Script::anim_list_custom(lua_State* vm)
     return 1;
 }
 
+namespace {
+
+int push_pose_unavailable(lua_State* vm)
+{
+    lua_pushboolean(vm, 0);
+    lua_pushliteral(vm, "anim pose service unavailable");
+    return 2;
+}
+
+[[nodiscard]] bool read_pose_ped(lua_State* vm, int index, uint64_t& out)
+{
+    if (!read_exact_u64(vm, index, out) || out == 0u)
+        luaL_error(vm, "ped must be a non-zero integer");
+    return true;
+}
+
+[[nodiscard]] bool read_pose_bone(lua_State* vm, int index, uint32_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(vm, index, &length);
+        if (!text || length == 0u)
+            luaL_error(vm, "bone name is empty");
+        out = compute_joaat(std::string_view(text, length));
+        return true;
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 || std::floor(value) != value)
+            luaL_error(vm, "bone hash must be a uint32");
+        out = static_cast<uint32_t>(value);
+        return true;
+    }
+    luaL_typeerror(vm, index, "string or number");
+}
+
+[[nodiscard]] bool read_finite_f32(double value, float& out)
+{
+    if (!std::isfinite(value) || value > static_cast<double>(std::numeric_limits<float>::max()) ||
+        value < -static_cast<double>(std::numeric_limits<float>::max())) {
+        return false;
+    }
+    out = static_cast<float>(value);
+    return std::isfinite(out);
+}
+
+void read_pose_component(lua_State* vm, const char* key, int axis, float& out)
+{
+    lua_getfield(vm, -1, key);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        lua_rawgeti(vm, -1, axis);
+    }
+    if (lua_type(vm, -1) != LUA_TNUMBER)
+        luaL_error(vm, "pose component must be a number");
+    if (!read_finite_f32(lua_tonumber(vm, -1), out))
+        luaL_error(vm, "pose component must be finite");
+    lua_pop(vm, 1);
+}
+
+} // namespace
+
+int Script::anim_pose_is_available(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    lua_pushboolean(vm, (api != nullptr && api->is_hook_active(api->ctx) != 0) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_pose_set(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    if (!api)
+        return push_pose_unavailable(vm);
+
+    uint64_t ped = 0u;
+    uint32_t bone = 0u;
+    (void)read_pose_ped(vm, 1, ped);
+    (void)read_pose_bone(vm, 2, bone);
+
+    vise_anim_pose_override_v1 override{};
+    override.size = sizeof(override);
+    override.bone = bone;
+    override.weight = 1.0f;
+    override.rot_w = 1.0f;
+
+    if (!lua_isnoneornil(vm, 3)) {
+        if (lua_type(vm, 3) != LUA_TTABLE)
+            luaL_typeerror(vm, 3, "table");
+
+        lua_getfield(vm, 3, "weight");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TNUMBER)
+                luaL_error(vm, "pose option 'weight' must be a number");
+            float weight = 0.0f;
+            if (!read_finite_f32(lua_tonumber(vm, -1), weight) || weight < 0.0f || weight > 1.0f)
+                luaL_error(vm, "pose option 'weight' must be from 0 to 1");
+            override.weight = weight;
+        }
+        lua_pop(vm, 1);
+
+        bool additive = false;
+        (void)read_opt_bool_field(vm, 3, "additive", additive);
+        if (additive)
+            override.flags |= VISE_ANIM_POSE_ADDITIVE;
+
+        lua_getfield(vm, 3, "ttl");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TNUMBER)
+                luaL_error(vm, "pose option 'ttl' must be an integer");
+            const double value = lua_tonumber(vm, -1);
+            if (!std::isfinite(value) || value < 0.0 || value > static_cast<double>(kPoseMaxTtlMs) ||
+                std::floor(value) != value) {
+                luaL_error(vm, "pose option 'ttl' is out of range");
+            }
+            override.ttl_ms = static_cast<int64_t>(value);
+        }
+        lua_pop(vm, 1);
+
+        lua_getfield(vm, 3, "rot");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TTABLE)
+                luaL_error(vm, "pose option 'rot' must be a table");
+            read_pose_component(vm, "x", 1, override.rot_x);
+            read_pose_component(vm, "y", 2, override.rot_y);
+            read_pose_component(vm, "z", 3, override.rot_z);
+            read_pose_component(vm, "w", 4, override.rot_w);
+            override.flags |= VISE_ANIM_POSE_WRITE_ROTATION;
+        }
+        lua_pop(vm, 1);
+
+        lua_getfield(vm, 3, "pos");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TTABLE)
+                luaL_error(vm, "pose option 'pos' must be a table");
+            read_pose_component(vm, "x", 1, override.pos_x);
+            read_pose_component(vm, "y", 2, override.pos_y);
+            read_pose_component(vm, "z", 3, override.pos_z);
+            override.flags |= VISE_ANIM_POSE_WRITE_TRANSLATION;
+        }
+        lua_pop(vm, 1);
+    }
+
+    if ((override.flags & (VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION)) == 0u)
+        luaL_error(vm, "pose options need rot or pos");
+
+    auto& self = script(vm);
+    const auto status = api->set_override(api->ctx, ped, self.pose_owner_id_, &override);
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::anim_pose_clear(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    if (!api)
+        return push_pose_unavailable(vm);
+    uint64_t ped = 0u;
+    (void)read_pose_ped(vm, 1, ped);
+    const auto status = api->clear_ped(api->ctx, ped);
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::anim_pose_clear_all(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    if (!api)
+        return push_pose_unavailable(vm);
+    auto& self = script(vm);
+    const auto status = api->clear_owner(api->ctx, self.pose_owner_id_);
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
 void Script::release_anim_resources() noexcept
 {
     vise::luau::anim::release_script_anims(host_, anim_resources_);
@@ -5518,6 +5738,7 @@ void Script::unload(UnloadReason reason)
     storage_frozen_ = false;
     release_owned_canvases();
     release_anim_resources();
+    release_pose_overrides();
     stop_script_audio();
     vise::luau::spatial_stop_all(this);
 }
@@ -6131,6 +6352,16 @@ struct Runtime {
         }
     }
 
+    void release_pose_resources() noexcept
+    {
+        if (active)
+            active->release_pose_overrides();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_pose_overrides();
+        }
+    }
+
     void unload_all(Script::UnloadReason reason) noexcept
     {
         if (active)
@@ -6166,6 +6397,7 @@ struct Runtime {
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
     uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
     std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
+    std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -10431,6 +10663,23 @@ void Script::release_spawn_entries() noexcept
     spawn_filters_.clear();
 }
 
+const vise_anim_pose_api_v1* Script::pose_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->pose_api.load(std::memory_order_acquire);
+    return pose_api_usable(api) ? api : nullptr;
+}
+
+void Script::release_pose_overrides() noexcept
+{
+    const auto* api = runtime_ ? runtime_->pose_api.load(std::memory_order_acquire) : nullptr;
+    if (!pose_api_usable(api) || pose_owner_id_ == 0u)
+        return;
+    (void)api->clear_owner(api->ctx, pose_owner_id_);
+}
+
 int Script::call_spawn_filter_trampoline(lua_State* vm)
 {
     auto* ctx = static_cast<SpawnFilterCallCtx*>(lua_touserdata(vm, 1));
@@ -10990,6 +11239,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->gameui.store(nullptr, std::memory_order_release);
         runtime->release_spawn_resources();
         runtime->spawn_bridge.store(nullptr, std::memory_order_release);
+        runtime->release_pose_resources();
+        runtime->pose_api.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
         anim_event_handle = runtime->anim_event_handle;
@@ -11086,6 +11337,20 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
         runtime->release_gameui_resources();
         ++runtime->gameui_generation;
         runtime->gameui.store(bridge, std::memory_order_release);
+    }
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_ANIM_POSE_BRIDGE(const vise_anim_pose_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge && !pose_api_usable(bridge))
+        return VISE_ERR_ABI_MISMATCH;
+    if (runtime->pose_api.load(std::memory_order_acquire) != bridge) {
+        runtime->release_pose_resources();
+        runtime->pose_api.store(bridge, std::memory_order_release);
     }
     return VISE_OK;
 }
