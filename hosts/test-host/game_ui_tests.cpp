@@ -2478,12 +2478,13 @@ bool test_ui_pictures_live()
     CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_INTERNAL);
     CHECK(g_live.groups.empty() && g_live.lock_depth == 0);
 
-    // One in the release loses the hold: it is not tried a second time.
+    // One in the release loses the hold: it is not tried a second time, and unload knows of it.
     runtime.texture_sets_faulted.store(false);
     CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK);
+    CHECK(!runtime.texture_set_release_failed.load());
     g_live.fault_in_release = true;
     CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_INTERNAL);
-    CHECK(runtime.texture_sets_faulted.load());
+    CHECK(runtime.texture_sets_faulted.load() && runtime.texture_set_release_failed.load());
     g_live.fault_in_release = false;
     CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
     CHECK(g_live.groups.at(photo) == 1);
@@ -2516,6 +2517,29 @@ bool test_ui_pictures_live()
     CHECK(last_line == "game ui: 2 texture sets not given back (a game call failed)");
     CHECK(g_live.dictionary_holds == 1); // not tried after the fault
     CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
+
+    // The same answer when the faulting tick ends the wait, long before its deadline.
+    runtime.texture_sets_faulted.store(false);
+    runtime.texture_sets_closing.store(false);
+    runtime.texture_set_release_failed.store(false);
+    g_live.groups.clear();
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK);
+    g_live.fault_in_release = true;
+    std::atomic<bool> stop{false};
+    std::thread game_thread([&runtime, &stop] {
+        while (!stop.load() &&
+               runtime.texture_set_release_asked.load() == runtime.texture_set_release_done.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!stop.load())
+            game_ui_game_thread_tick(runtime);
+    });
+    const bool given_back = game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(5000));
+    const bool settled =
+        runtime.texture_set_release_done.load() == runtime.texture_set_release_asked.load();
+    stop.store(true);
+    game_thread.join();
+    g_live.fault_in_release = false;
+    CHECK(settled && !given_back);
     CHECK(g_live.lock_depth == 0 && !g_live.unlocked_call);
     return true;
 }

@@ -10643,6 +10643,8 @@ vise_status_t texture_set_release_impl(GameUiRuntime& runtime, uint64_t key) noe
     const int32_t released = calls.release(calls.user, held->object);
     if (released == 0)
         return VISE_ERR_INTERNAL; // not tried: still held, shutdown tries again
+    if (released < 0)
+        runtime.texture_set_release_failed.store(true, std::memory_order_release);
     *held = {};                   // given back, or lost to a fault: never twice
     return released > 0 ? VISE_OK : VISE_ERR_INTERNAL;
 }
