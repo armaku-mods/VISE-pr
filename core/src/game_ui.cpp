@@ -10649,8 +10649,9 @@ vise_status_t texture_set_release_impl(GameUiRuntime& runtime, uint64_t key) noe
 
 // Every hold back to the game, when VISE unloads. Off the game thread nothing
 // can be asked: the record stays so a later game-thread tick can retry.
-// False when any hold is still outstanding; one whose release faulted is lost,
-// not outstanding: it is reported and never tried again.
+// False when any hold is still outstanding. One whose release faulted is lost,
+// and so is every other from then on (no set call is made after a fault): they
+// are reported and never tried again.
 bool release_texture_sets(GameUiRuntime& runtime) noexcept
 {
     std::lock_guard<std::mutex> guard(runtime.texture_set_mutex);
@@ -10664,11 +10665,11 @@ bool release_texture_sets(GameUiRuntime& runtime) noexcept
         // release == 0 means the game did not take the set back. Wiping the
         // slot would drop the only handle a later tick could retry with.
         const int32_t released = can_call ? calls.release(calls.user, held.object) : 0;
-        if (released == 0) {
+        if (released == 0 && !runtime.texture_sets_faulted.load(std::memory_order_acquire)) {
             ++kept;
             continue;
         }
-        if (released < 0)
+        if (released <= 0)
             ++lost;
         held = {};
     }
@@ -10680,6 +10681,7 @@ bool release_texture_sets(GameUiRuntime& runtime) noexcept
         report(runtime, line);
     }
     if (lost != 0u) {
+        runtime.texture_set_release_failed.store(true, std::memory_order_release);
         std::snprintf(line, sizeof(line),
                       "game ui: %u texture sets not given back (a game call failed)",
                       lost);
@@ -17237,6 +17239,10 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 
 bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept
 {
+    const auto all_given_back = [&runtime] {
+        return !runtime.texture_set_release_failed.load(std::memory_order_acquire) &&
+               !runtime.map_row_picture_release_failed.load(std::memory_order_acquire);
+    };
     runtime.texture_sets_closing.store(true, std::memory_order_release); // no new holds
     bool any = false;
     {
@@ -17252,7 +17258,7 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
             any = any || slot.picture_key != 0u;
     }
     if (!any)
-        return !runtime.map_row_picture_release_failed.load(std::memory_order_acquire);
+        return all_given_back();
     g_texture_set_release_pending.store(true, std::memory_order_release);
     const uint32_t asked = runtime.texture_set_release_asked.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     const auto until = std::chrono::steady_clock::now() + wait;
@@ -17261,7 +17267,7 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
             return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    return !runtime.map_row_picture_release_failed.load(std::memory_order_acquire);
+    return all_given_back();
 }
 
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept
@@ -17476,6 +17482,7 @@ bool init_game_ui(
     runtime.ui_pictures_ready = false;
     runtime.texture_sets_faulted.store(false);
     runtime.texture_sets_closing.store(false);
+    runtime.texture_set_release_failed.store(false);
     {
         auto& atlas = runtime.game_atlas;
         join_game_atlas(atlas);

@@ -2500,6 +2500,22 @@ bool test_ui_pictures_live()
     CHECK(last_line == "game ui: 1 texture sets not given back (a game call failed)");
     CHECK(api->texture_set_release(api->ctx, photo) == VISE_ERR_NOT_FOUND);
     CHECK(g_live.groups.at(photo) == 1);
+
+    // Asked of the game thread: a fault costs every hold, one tick settles it, and the caller hears of it.
+    runtime.texture_sets_faulted.store(false);
+    runtime.texture_set_release_failed.store(false);
+    g_live.groups.clear();
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_OK);
+    CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK);
+    CHECK(g_live.groups.at(photo) == 1 && g_live.dictionary_holds == 1);
+    CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0))); // no tick yet
+    g_live.fault_in_release = true;
+    game_ui_game_thread_tick(runtime);
+    g_live.fault_in_release = false;
+    CHECK(runtime.texture_set_release_done.load() == runtime.texture_set_release_asked.load());
+    CHECK(last_line == "game ui: 2 texture sets not given back (a game call failed)");
+    CHECK(g_live.dictionary_holds == 1); // not tried after the fault
+    CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
     CHECK(g_live.lock_depth == 0 && !g_live.unlocked_call);
     return true;
 }

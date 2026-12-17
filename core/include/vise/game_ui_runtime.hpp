@@ -749,6 +749,7 @@ struct GameUiRuntime {
     // game_ui_game_thread_tick answers once it has.
     std::atomic<uint32_t> texture_set_release_asked{0u};
     std::atomic<uint32_t> texture_set_release_done{0u};
+    std::atomic<bool> texture_set_release_failed{false}; // a hold was lost at that
     std::mutex texture_set_mutex;                  // guards `texture_sets`
     std::array<HeldTextureSet, max_texture_sets> texture_sets{};
     std::mutex picture_mutex; // guards `pictures` and `aliases`
