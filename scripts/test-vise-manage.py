@@ -5139,5 +5139,414 @@ local api = require( --[[ shared API ]] "api")
                 self.assertFalse((linked / "ViceHook.dll").exists())
 
 
+class VmodPackageTests(unittest.TestCase):
+    """`.vmod` pack / install / list / verify / remove."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    @staticmethod
+    def _text(result: subprocess.CompletedProcess[str]) -> str:
+        return (result.stdout or "") + (result.stderr or "")
+
+    def _source(
+        self,
+        folder: Path,
+        mod_id: str,
+        files: Dict[str, bytes],
+        **extra: object,
+    ) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        document: Dict[str, object] = {
+            "schema": "vise.vmod.v1",
+            "id": mod_id,
+            "name": extra.get("name", mod_id),
+            "version": extra.get("version", "1.0.0"),
+            "author": extra.get("author", "Tester"),
+            "min_vise_version": extra.get("min_vise_version", "0.7.1"),
+        }
+        if "depends" in extra:
+            document["depends"] = extra["depends"]
+        if extra.get("description"):
+            document["description"] = extra["description"]
+        (folder / "vmod.json").write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        for rel, payload in files.items():
+            dest = folder.joinpath(*rel.split("/"))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(payload)
+        return folder
+
+    def _pack(self, folder: Path, out: Path) -> subprocess.CompletedProcess[str]:
+        return run_cli("mod", "pack", str(folder), "--out", str(out), "--json")
+
+    def _install(self, package: Path, target: Path) -> subprocess.CompletedProcess[str]:
+        return run_cli("mod", "install", str(package), "--target", str(target), "--json")
+
+    def _write_zip(self, path: Path, entries: Dict[str, bytes]) -> None:
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, payload in entries.items():
+                archive.writestr(name, payload)
+
+    def _document(self, files: Dict[str, bytes], **extra: object) -> bytes:
+        listed = {rel: hashlib.sha256(payload).hexdigest() for rel, payload in files.items()}
+        document: Dict[str, object] = {
+            "schema": "vise.vmod.v1",
+            "id": extra.get("id", "sample-mod"),
+            "name": extra.get("name", "Sample"),
+            "version": extra.get("version", "1.0.0"),
+            "author": extra.get("author", "Tester"),
+            "min_vise_version": extra.get("min_vise_version", "0.7.1"),
+            "depends": extra.get("depends", []),
+            "files": listed,
+        }
+        return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    def test_pack_install_list_verify_remove_round_trip(self) -> None:
+        files = {
+            "scripts/hello.luau": b"print('hello')\n",
+            "scripts/lib/util.luau": b"return {}\n",
+            "plugins/hello.asi": b"asi-bytes",
+            "plugins/locales/de.json": b'{"ok":true}\n',
+            "mods/stream/vehicles/car.ztd": b"RSC8-not-really",
+        }
+        src = self._source(self.root / "src", "sample-mod", files, name="Sample Mod")
+        first = self.root / "sample.vmod"
+        second = self.root / "sample-again.vmod"
+        packed = self._pack(src, first)
+        self.assertEqual(packed.returncode, 0, self._text(packed))
+        again = self._pack(src, second)
+        self.assertEqual(again.returncode, 0, self._text(again))
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+
+        with zipfile.ZipFile(first) as archive:
+            stored = json.loads(archive.read("vmod.json"))
+            names = archive.namelist()
+        self.assertEqual(stored["schema"], "vise.vmod.v1")
+        self.assertEqual(names, sorted(names))
+        for rel, payload in files.items():
+            self.assertEqual(stored["files"][rel], hashlib.sha256(payload).hexdigest())
+
+        runner = self.root / "runner"
+        runner.mkdir()
+        installed = self._install(first, runner)
+        self.assertEqual(installed.returncode, 0, self._text(installed))
+        for rel, payload in files.items():
+            self.assertEqual((runner / rel).read_bytes(), payload)
+        manifest = json.loads((runner / ".vise-mods-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema"], "vise.mods-manifest.v1")
+        self.assertEqual(manifest["mods"][0]["id"], "sample-mod")
+
+        listed = json.loads(run_cli("mod", "list", "--target", str(runner), "--json").stdout)
+        self.assertEqual([item["id"] for item in listed["mods"]], ["sample-mod"])
+        verified = run_cli("mod", "verify", "--target", str(runner), "--json")
+        self.assertEqual(verified.returncode, 0, self._text(verified))
+        self.assertTrue(json.loads(verified.stdout)["ok"])
+
+        (runner / "scripts" / "hello.luau").write_bytes(b"user changed\n")
+        dirty = run_cli("mod", "verify", "--target", str(runner), "--json")
+        self.assertEqual(dirty.returncode, 1, self._text(dirty))
+        report = json.loads(dirty.stdout)
+        self.assertFalse(report["ok"])
+        mismatch = next(
+            item for item in report["mods"][0]["files"] if item["path"] == "scripts/hello.luau"
+        )
+        self.assertEqual(mismatch["status"], "mismatch")
+        self.assertEqual((runner / "scripts" / "hello.luau").read_bytes(), b"user changed\n")
+
+        removed = run_cli("mod", "remove", "sample-mod", "--target", str(runner), "--json")
+        self.assertEqual(removed.returncode, 0, self._text(removed))
+        body = json.loads(removed.stdout)
+        self.assertIn("scripts/hello.luau", [item["path"] for item in body["preserved"]])
+        self.assertIn("scripts/lib/util.luau", body["removed"])
+        self.assertEqual((runner / "scripts" / "hello.luau").read_bytes(), b"user changed\n")
+        self.assertFalse((runner / "scripts" / "lib" / "util.luau").exists())
+        self.assertFalse((runner / "plugins" / "hello.asi").exists())
+        self.assertFalse((runner / "mods" / "stream" / "vehicles" / "car.ztd").exists())
+        self.assertFalse((runner / ".vise-mods-manifest.json").exists())
+        empty = json.loads(run_cli("mod", "list", "--target", str(runner), "--json").stdout)
+        self.assertEqual(empty["mods"], [])
+
+    def test_rejects_zip_slip(self) -> None:
+        payload = b"ok\n"
+        digest = hashlib.sha256(payload).hexdigest()
+        slips = (
+            "../slipped.txt",
+            "scripts/../../slipped.txt",
+            "..\\..\\slipped.txt",
+            "/tmp/slipped.txt",
+            "C:/Windows/slipped.txt",
+        )
+        for name in slips:
+            with self.subTest(name=name):
+                package = self.root / "slip.vmod"
+                self._write_zip(package, {
+                    "vmod.json": self._document({"scripts/ok.luau": payload}),
+                    "scripts/ok.luau": payload,
+                    name: b"escaped",
+                })
+                runner = self.root / "runner"
+                runner.mkdir(exist_ok=True)
+                result = self._install(package, runner)
+                self.assertNotEqual(result.returncode, 0, self._text(result))
+                self.assertIn("traversal", self._text(result).lower())
+                self.assertFalse((self.root / "slipped.txt").exists())
+                self.assertFalse((runner / "slipped.txt").exists())
+                self.assertFalse((runner / "scripts" / "ok.luau").exists())
+                self.assertFalse((runner / ".vise-mods-manifest.json").exists())
+                self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+
+        package = self.root / "manifest-slip.vmod"
+        evil = {
+            "schema": "vise.vmod.v1",
+            "id": "sample-mod",
+            "name": "Sample",
+            "version": "1.0.0",
+            "author": "Tester",
+            "min_vise_version": "0.7.1",
+            "depends": [],
+            "files": {"scripts/../../outside.txt": hashlib.sha256(b"nope").hexdigest()},
+        }
+        self._write_zip(package, {
+            "vmod.json": (json.dumps(evil) + "\n").encode("utf-8"),
+            "scripts/ok.luau": payload,
+        })
+        runner = self.root / "runner-manifest"
+        runner.mkdir()
+        result = self._install(package, runner)
+        self.assertNotEqual(result.returncode, 0, self._text(result))
+        self.assertIn("traversal", self._text(result).lower())
+        self.assertFalse((self.root / "outside.txt").exists())
+        self.assertFalse((runner / "scripts" / "ok.luau").exists())
+
+    def test_rejects_foreign_core_dlls_and_data_payloads(self) -> None:
+        for name in ("xinput1_4.dll", "ViceHook.dll", "vise_core.dll", "XInput1_4.DLL"):
+            with self.subTest(pack=name):
+                src = self.root / f"src-{name.replace('.', '-')}"
+                self._source(src, "bad-mod", {f"plugins/{name}": b"MZ-foreign"})
+                result = self._pack(src, self.root / "bad.vmod")
+                self.assertNotEqual(result.returncode, 0, self._text(result))
+                self.assertIn(name.lower(), self._text(result).lower())
+                self.assertFalse((self.root / "bad.vmod").exists())
+
+        for rel in ("scripts/save.data", "mods/stream/cache.DATA", "plugins/locales/pack.data"):
+            with self.subTest(pack=rel):
+                src = self.root / "data-src"
+                if src.exists():
+                    shutil.rmtree(src)
+                self._source(src, "data-mod", {rel: b"save"})
+                result = self._pack(src, self.root / "data.vmod")
+                self.assertNotEqual(result.returncode, 0, self._text(result))
+                self.assertIn(".data", self._text(result).lower())
+
+        foreign = b"not-vise"
+        rel = "plugins/xinput1_4.dll"
+        package = self.root / "foreign.vmod"
+        self._write_zip(package, {
+            "vmod.json": self._document({rel: foreign}, id="foreign-mod"),
+            rel: foreign,
+        })
+        runner = self.root / "runner"
+        runner.mkdir()
+        result = self._install(package, runner)
+        self.assertNotEqual(result.returncode, 0, self._text(result))
+        self.assertIn("xinput1_4.dll", self._text(result).lower())
+        self.assertFalse((runner / "plugins" / "xinput1_4.dll").exists())
+        self.assertFalse((runner / "xinput1_4.dll").exists())
+        self.assertFalse((runner / ".vise-mods-manifest.json").exists())
+
+        data_rel = "scripts/user.data"
+        package = self.root / "data.vmod"
+        self._write_zip(package, {
+            "vmod.json": self._document({data_rel: b"save"}, id="data-mod"),
+            data_rel: b"save",
+        })
+        result = self._install(package, runner)
+        self.assertNotEqual(result.returncode, 0, self._text(result))
+        self.assertIn(".data", self._text(result).lower())
+        self.assertFalse((runner / "scripts" / "user.data").exists())
+
+    def test_cross_mod_and_user_file_conflicts(self) -> None:
+        runner = self.root / "runner"
+        runner.mkdir()
+        mod_a = self._source(
+            self.root / "mod-a",
+            "mod-a",
+            {"scripts/shared.luau": b"from-a\n", "scripts/only-a.luau": b"a\n"},
+            name="Mod A",
+        )
+        mod_b = self._source(
+            self.root / "mod-b",
+            "mod-b",
+            {"scripts/Shared.luau": b"from-b\n", "scripts/only-b.luau": b"b\n"},
+            name="Mod B",
+        )
+        packed_a = self.root / "a.vmod"
+        packed_b = self.root / "b.vmod"
+        self.assertEqual(self._pack(mod_a, packed_a).returncode, 0)
+        self.assertEqual(self._pack(mod_b, packed_b).returncode, 0)
+        installed = self._install(packed_a, runner)
+        self.assertEqual(installed.returncode, 0, self._text(installed))
+        conflict = self._install(packed_b, runner)
+        self.assertNotEqual(conflict.returncode, 0, self._text(conflict))
+        self.assertIn("conflict", self._text(conflict).lower())
+        self.assertEqual((runner / "scripts" / "shared.luau").read_bytes(), b"from-a\n")
+        self.assertFalse((runner / "scripts" / "only-b.luau").exists())
+        self.assertTrue((runner / "scripts" / "only-a.luau").is_file())
+        listed = json.loads(run_cli("mod", "list", "--target", str(runner), "--json").stdout)
+        self.assertEqual([item["id"] for item in listed["mods"]], ["mod-a"])
+
+        user_runner = self.root / "user-runner"
+        (user_runner / "scripts").mkdir(parents=True)
+        (user_runner / "scripts" / "mine.luau").write_bytes(b"mine\n")
+        user_src = self._source(self.root / "user-mod", "user-mod", {"scripts/mine.luau": b"theirs\n"})
+        user_pkg = self.root / "user.vmod"
+        self.assertEqual(self._pack(user_src, user_pkg).returncode, 0)
+        blocked = self._install(user_pkg, user_runner)
+        self.assertNotEqual(blocked.returncode, 0, self._text(blocked))
+        self.assertIn("conflict", self._text(blocked).lower())
+        self.assertEqual((user_runner / "scripts" / "mine.luau").read_bytes(), b"mine\n")
+        self.assertFalse((user_runner / ".vise-mods-manifest.json").exists())
+
+    def test_remove_preserves_user_edited_file_only(self) -> None:
+        runner = self.root / "runner"
+        runner.mkdir()
+        owned = {
+            "scripts/keep.luau": b"original-keep\n",
+            "scripts/edit.luau": b"original-edit\n",
+        }
+        other = {"plugins/other.asi": b"other-mod"}
+        src = self._source(self.root / "src", "edit-mod", owned)
+        other_src = self._source(self.root / "other", "other-mod", other, name="Other")
+        package = self.root / "edit.vmod"
+        other_pkg = self.root / "other.vmod"
+        self.assertEqual(self._pack(src, package).returncode, 0)
+        self.assertEqual(self._pack(other_src, other_pkg).returncode, 0)
+        self.assertEqual(self._install(package, runner).returncode, 0)
+        self.assertEqual(self._install(other_pkg, runner).returncode, 0)
+        (runner / "scripts" / "edit.luau").write_bytes(b"user kept this\n")
+
+        upgraded = self._source(
+            self.root / "src-v2",
+            "edit-mod",
+            {"scripts/keep.luau": b"replaced-keep\n", "scripts/edit.luau": b"replaced-edit\n"},
+            version="1.1.0",
+        )
+        upgrade_pkg = self.root / "edit-v2.vmod"
+        self.assertEqual(self._pack(upgraded, upgrade_pkg).returncode, 0)
+        refused = self._install(upgrade_pkg, runner)
+        self.assertNotEqual(refused.returncode, 0, self._text(refused))
+        self.assertIn("conflict", self._text(refused).lower())
+        self.assertEqual((runner / "scripts" / "edit.luau").read_bytes(), b"user kept this\n")
+        self.assertEqual((runner / "scripts" / "keep.luau").read_bytes(), b"original-keep\n")
+
+        removed = run_cli("mod", "remove", "edit-mod", "--target", str(runner), "--json")
+        self.assertEqual(removed.returncode, 0, self._text(removed))
+        body = json.loads(removed.stdout)
+        self.assertEqual(body["removed"], ["scripts/keep.luau"])
+        self.assertEqual(body["preserved"], [{"path": "scripts/edit.luau", "reason": "changed since install"}])
+        self.assertEqual((runner / "scripts" / "edit.luau").read_bytes(), b"user kept this\n")
+        self.assertFalse((runner / "scripts" / "keep.luau").exists())
+        self.assertEqual((runner / "plugins" / "other.asi").read_bytes(), b"other-mod")
+        listed = json.loads(run_cli("mod", "list", "--target", str(runner), "--json").stdout)
+        self.assertEqual([item["id"] for item in listed["mods"]], ["other-mod"])
+
+    def test_depends_and_min_vise_version(self) -> None:
+        runner = self.root / "runner"
+        runner.mkdir()
+        dep = self._source(self.root / "dep", "base-mod", {"scripts/base.luau": b"base\n"})
+        child = self._source(
+            self.root / "child",
+            "child-mod",
+            {"scripts/child.luau": b"child\n"},
+            depends=["base-mod"],
+        )
+        dep_pkg = self.root / "base.vmod"
+        child_pkg = self.root / "child.vmod"
+        self.assertEqual(self._pack(dep, dep_pkg).returncode, 0)
+        self.assertEqual(self._pack(child, child_pkg).returncode, 0)
+        early = self._install(child_pkg, runner)
+        self.assertNotEqual(early.returncode, 0, self._text(early))
+        self.assertIn("base-mod", self._text(early))
+        self.assertFalse((runner / "scripts" / "child.luau").exists())
+        self.assertEqual(self._install(dep_pkg, runner).returncode, 0)
+        self.assertEqual(self._install(child_pkg, runner).returncode, 0)
+        blocked = run_cli("mod", "remove", "base-mod", "--target", str(runner), "--json")
+        self.assertNotEqual(blocked.returncode, 0, self._text(blocked))
+        self.assertTrue((runner / "scripts" / "base.luau").is_file())
+        self.assertEqual(run_cli("mod", "remove", "child-mod", "--target", str(runner), "--json").returncode, 0)
+        self.assertEqual(run_cli("mod", "remove", "base-mod", "--target", str(runner), "--json").returncode, 0)
+
+        (runner / "vise-bundle.json").write_text(json.dumps({
+            "schema": "vise.bundle_manifest.v1",
+            "version": "0.7.0",
+            "target_build": "1.0.2.1",
+            "abi": "1.8",
+        }), encoding="utf-8")
+        needy = self._source(
+            self.root / "needy",
+            "needy-mod",
+            {"scripts/needy.luau": b"need\n"},
+            min_vise_version="0.7.1",
+        )
+        needy_pkg = self.root / "needy.vmod"
+        self.assertEqual(self._pack(needy, needy_pkg).returncode, 0)
+        too_old = self._install(needy_pkg, runner)
+        self.assertNotEqual(too_old.returncode, 0, self._text(too_old))
+        self.assertIn("0.7.1", self._text(too_old))
+        self.assertFalse((runner / "scripts" / "needy.luau").exists())
+        (runner / "vise-bundle.json").write_text(json.dumps({
+            "schema": "vise.bundle_manifest.v1",
+            "version": "0.8.0",
+            "target_build": "1.0.2.1",
+            "abi": "1.8",
+        }), encoding="utf-8")
+        self.assertEqual(self._install(needy_pkg, runner).returncode, 0, self._text(too_old))
+
+    def test_rejects_symlink_entries_nested_plugins_and_bad_metadata(self) -> None:
+        payload = b"ok\n"
+        info = zipfile.ZipInfo("scripts/evil.luau")
+        info.create_system = 3
+        info.external_attr = (0o120777) << 16
+        package = self.root / "link.vmod"
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("vmod.json", self._document({"scripts/ok.luau": payload}))
+            archive.writestr("scripts/ok.luau", payload)
+            archive.writestr(info, b"../outside")
+        runner = self.root / "runner"
+        runner.mkdir()
+        linked = self._install(package, runner)
+        self.assertNotEqual(linked.returncode, 0, self._text(linked))
+        self.assertIn("symlink", self._text(linked).lower())
+        self.assertFalse((runner / "scripts" / "evil.luau").exists())
+        self.assertFalse((self.root / "outside").exists())
+
+        nested = self._source(self.root / "nested", "nested-mod", {"plugins/extra/nested.asi": b"nope"})
+        result = self._pack(nested, self.root / "nested.vmod")
+        self.assertNotEqual(result.returncode, 0, self._text(result))
+        self.assertIn("plugins/", self._text(result))
+
+        described = self._source(
+            self.root / "described",
+            "described-mod",
+            {"scripts/one.luau": b"one\n"},
+            description="not in the schema",
+        )
+        result = self._pack(described, self.root / "described.vmod")
+        self.assertNotEqual(result.returncode, 0, self._text(result))
+        self.assertIn("unknown key", self._text(result))
+
+        selfish = self._source(
+            self.root / "selfish",
+            "selfish-mod",
+            {"scripts/one.luau": b"one\n"},
+            depends=["selfish-mod"],
+        )
+        result = self._pack(selfish, self.root / "selfish.vmod")
+        self.assertNotEqual(result.returncode, 0, self._text(result))
+        self.assertIn("itself", self._text(result))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

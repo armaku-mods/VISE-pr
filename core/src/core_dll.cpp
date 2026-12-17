@@ -2295,39 +2295,76 @@ bool other_thread_holds_pin(uintptr_t thread) noexcept
     return std::chrono::steady_clock::now().time_since_epoch().count() < until;
 }
 
-// Waits for any in-flight script_tick_detour() dispatch to exit and acquires
-// dispatch_lock before resetting scheduler.rich_pin. script_tick_detour()
-// mutates rich_pin under dispatch_lock (not g_core_dispatch_mutex); acquiring
-// dispatch_lock outside g_core_dispatch_mutex preserves the lock order used by
-// script_tick_detour().
-void drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds timeout) noexcept
+// Acquires dispatch_lock once no script thread is inside a tick, and resets
+// scheduler.rich_pin before returning. The lock stays held: the caller nulls
+// the bridge, then clears it. script_tick_detour() mutates rich_pin under
+// dispatch_lock (not g_core_dispatch_mutex); taking dispatch_lock outside
+// g_core_dispatch_mutex preserves that order. False on timeout, lock not held.
+bool quiesce_script_bridge(std::chrono::milliseconds timeout) noexcept
 {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
         if (g_script_bridge.in_dispatch.load(std::memory_order_acquire) == 0u &&
             !g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire)) {
-            g_script_bridge.scheduler.rich_pin.reset();
-            publish_pin_hint();
+            // Story ticks bump in_dispatch without dispatch_lock. Recheck after
+            // the acquire so a tick that entered in that window is not declared done.
+            if (g_script_bridge.in_dispatch.load(std::memory_order_acquire) == 0u) {
+                g_script_bridge.scheduler.rich_pin.reset();
+                publish_pin_hint();
+                return true;
+            }
             g_script_bridge.dispatch_lock.clear(std::memory_order_release);
-            return;
         }
         if (std::chrono::steady_clock::now() >= deadline)
-            return;
+            return false;
         std::this_thread::yield();
     }
 }
 
+// 500 ms is only how long we wait before saying so. A tick still inside
+// core->dispatch (scriptWait yields the fiber and keeps in_dispatch) must not
+// come back onto a freed Core, so a timeout is not permission to null it.
+// A few more tries, then keep waiting: pointers are cleared only once the
+// detour has left, and this stack frame (Core, spawners, text labels) stays up.
 void clear_script_bridge() noexcept
 {
     g_script_bridge.active.store(false, std::memory_order_release);
-    drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
-    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-    g_script_bridge.ped_spawn = nullptr;
-    g_script_bridge.object_spawn = nullptr;
-    g_script_bridge.item_give = nullptr;
-    g_script_bridge.core = nullptr;
-    g_script_bridge.story = nullptr;
-    g_script_bridge.text_labels = nullptr;
+    bool quiesced = quiesce_script_bridge(std::chrono::milliseconds(500));
+    if (!quiesced) {
+        log_runtime_message(
+            VISE_LOG_WARN,
+            "script-thread shutdown: a tick still holds core after 500 ms "
+            "(in_dispatch or dispatch_lock); not releasing core, spawners, or text labels");
+        for (uint32_t attempt = 0u; attempt < 4u && !quiesced; ++attempt)
+            quiesced = quiesce_script_bridge(std::chrono::milliseconds(500));
+    }
+    if (!quiesced) {
+        log_runtime_message(
+            VISE_LOG_WARN,
+            "script-thread shutdown: dispatch still in flight; core stays alive and "
+            "vise_core stays loaded until the game exits");
+        uint32_t waits = 0u;
+        while (!quiesced) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            quiesced = quiesce_script_bridge(std::chrono::milliseconds(500));
+            ++waits;
+            if (waits % 10u == 0u) {
+                log_runtime_message(
+                    VISE_LOG_WARN,
+                    "script-thread shutdown: still inside a script tick; core was not released");
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+        g_script_bridge.ped_spawn = nullptr;
+        g_script_bridge.object_spawn = nullptr;
+        g_script_bridge.item_give = nullptr;
+        g_script_bridge.core = nullptr;
+        g_script_bridge.story = nullptr;
+        g_script_bridge.text_labels = nullptr;
+    }
+    g_script_bridge.dispatch_lock.clear(std::memory_order_release);
 }
 
 // Called on the script thread while a tick is due. True when the game script
@@ -2477,14 +2514,27 @@ void script_tick_detour(void* script_thread)
         return;
     }
     if (!in_vise_tick && g_script_bridge.active.load(std::memory_order_acquire)) {
-        g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
+        // Same shape as the plugin DispatchScopeGuard: a throw from story->tick
+        // must not leave in_dispatch elevated or the shutdown drain never finishes.
+        struct StoryInDispatchGuard {
+            bool tick_flag = false;
+            StoryInDispatchGuard() noexcept
+            {
+                g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            ~StoryInDispatchGuard() noexcept
+            {
+                if (tick_flag)
+                    g_in_story_tick = false;
+                g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        } story_guard;
         if (g_script_bridge.active.load(std::memory_order_acquire) &&
             g_script_bridge.story && g_script_bridge.story->pending()) {
             g_in_story_tick = true;
+            story_guard.tick_flag = true;
             g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
-            g_in_story_tick = false;
         }
-        g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_release);
     }
 
     vise::core::game_ui_map_rows_tick();
@@ -6629,17 +6679,11 @@ private:
                     log(VISE_LOG_WARN, "object spawn: still waiting for task completion at shutdown");
                 if (item_give_state.pending.load(std::memory_order_acquire))
                     log(VISE_LOG_WARN, "item give: still waiting for task completion at shutdown");
-                g_script_bridge.active.store(false, std::memory_order_release);
-                drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
+                // active is cleared inside clear_script_bridge. Pointers stay until
+                // in_dispatch is 0 and dispatch_lock is free; a timeout parks there
+                // instead of freeing Core under a live detour.
+                clear_script_bridge();
                 (void)script_hook.uninstall();
-                {
-                    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                    g_script_bridge.ped_spawn = nullptr;
-                    g_script_bridge.object_spawn = nullptr;
-                    g_script_bridge.item_give = nullptr;
-                    g_script_bridge.core = nullptr;
-                    g_script_bridge.text_labels = nullptr;
-                }
                 // original_interp stays: a thread already in the detour still calls it.
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");

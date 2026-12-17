@@ -60,14 +60,14 @@ Otomatik algılama; VODKA Launcher, AmericasLauncher, Ignition, XSEmu, VILaunche
 | **LARPSLOP** | `LARPSLOP\` *(`larp.exe` ile aynı klasör)* |
 | **ReVIctory / VIctory** | `revictory.exe` veya `victory.exe` dosyasını içeren klasör |
 | **Vesper** | `vesper\` *(`vesper.exe` ile aynı klasör)* |
-| **Linux (`xmem` / Linux Vesper)** | Runner ikili dosyasının yanı, `LD_PRELOAD` ile başlatılır *(aşağıya bakın)* |
+| **Linux (`PengVIn` / `xmem` / Linux Vesper)** | `./Install-VISE.sh` çalıştırın *(PengVIn Proton `run.sh` veya yerel `LD_PRELOAD` — aşağıya bakın)* |
 
    Runner klasörünüzde artık runner `.exe` dosyasının yanında `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `profiles/`, `plugins/` ve `scripts/` bulunmalıdır.
-3. **Oyunu normal şekilde başlatın.** Trainer'ı kurduysanız shader derlemesinin bitmesini bekleyin, ardından VISE Menü'yü açmak için **`F4`** veya **`Insert`** tuşuna basın.
+3. **Oyunu normal şekilde başlatın.** Trainer'ı kurduysanız shader derlemesinin bitmesini bekleyin, ardından **`Insert`** tuşuna basın *(temiz kurulumda varsayılan; güncellemede **`F4`** korunur)* ve VISE Menü'yü açın.
 
 [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods) üzerinde, kurulumdan sonra VISE yükleyicisini, eklentilerini ve Luau betiklerini yönetmek için **Mods → VISE** sekmesini açın. Başlatıcının **Native mods** anahtarı ayrı olan `mods/` yükleyicisini denetler.
 
-Temiz kurulumda trainer'ın kopyalanmasını atlamak için trainer sorusuna **N** yanıtını verin veya iki kurulum aracından birine `--no-trainer` parametresini geçin. Yeni bir `vise.ini`, `enable_overlay = true` ile çekirdek bindirmeyi etkinleştirir ve `[luau]` altında `max_scripts = 32` değerini ayarlar.
+`Install-VISE.cmd`, yukarı ve aşağı oklarla etkileşimli bir trainer seçici açar (**VISE Menü**, **Kerosene + VISE Menü**, yayın arşivindeki sabit `optional/kerosene.zip` dosyasından çevrimdışı kurulan **yalnızca Kerosene**, veya **None**; sormadan geçmek için `--no-trainer`). Kerosene (`F4`) ile VISE Menü (`Insert`) birlikte kalsın diye `ViceHook.ini` yazar (`reload_key=145`, Scroll Lock). Yeni bir `vise.ini`, `enable_overlay = true` ve `game_tick = frame` değerlerini açar ve `[luau]` altında `max_scripts = 32` yazar. ViceHook ve Kerosene bindirmesi `enable_overlay = true` ister.
 
 **Yükleyici çakışmaları.** VISE'ın `xinput1_4.dll` dosyasını runner çalıştırılabilir dosyasının yanında tutun. Başka bir mod yükleyicisinin `xinput1_4.dll` dosyası onu değiştirir. Düz `.asi` modlarını runner'ın `plugins/` dizinine, `.luau` betiklerini ise `scripts/` dizinine koyun.
 
@@ -75,15 +75,21 @@ Temiz kurulumda trainer'ın kopyalanmasını atlamak için trainer sorusuna **N*
 
 > **Çalıştığını doğrulayın:** Bir kez başlattıktan sonra runner `.exe` dosyasının yanında bir `vise.log` dosyası belirir. `matched target image: build='1.0.2.1'` satırını ve trainer'ı kurduysanız `loaded plugin 'vise-menu.asi'` satırını görmelisiniz.
 
-### Linux (`xmem` / Linux Vesper)
+### Linux (`PengVIn` / `xmem` / Linux Vesper)
 
-1. [**Releases**](https://github.com/letilav0/VISE/releases/latest) sayfasından **`VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz`** dosyasını indirin ve üst düzey klasörünün içeriğini runner ikili dosyanızın yanına kopyalayın.
-2. Runner'ınızı `LD_PRELOAD` ile başlatın:
+1. [**Releases**](https://github.com/letilav0/VISE/releases/latest) sayfasından **`VISE-Runner-Bundle-*-windows-x64.zip`** arşivini açın *(**PengVIn** Proton/Wine `run.sh` ve tam DX12 bindirme için)* veya **`VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz`** arşivini açın *(yerel Linux ELF `pengvin` / `xmem` için)*, ardından tek adımlı kurucuyu çalıştırın:
    ```bash
-   cd /path/to/native-runner
-   LD_PRELOAD="$PWD/libvise_core.so" ./xmem
+   ./Install-VISE.sh --install /path/to/runner   # ya da ./Install-VISE.sh ile PengVIn / xmem kendiliğinden bulunur
    ```
-   Wine/Proton notları ve sorun giderme için [docs/linux-runner-guide.md](docs/linux-runner-guide.md) dosyasına bakın.
+2. Runner'ı başlatın:
+   ```bash
+   # PengVIn (Proton / Wine run.sh):
+   cd ~/Games/PengVIn && ./run.sh play 'WINEDLLOVERRIDES=mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d'
+
+   # Yerel Linux ELF (yerel PengVIn / xmem):
+   cd /path/to/native-runner && LD_PRELOAD="$PWD/libvise_core.so" ./xmem
+   ```
+   PengVIn kurulumu, SteamOS başlatma seçenekleri ve sorun giderme için [docs/linux-runner-guide.md](docs/linux-runner-guide.md) dosyasına bakın.
 
 ---
 
@@ -91,7 +97,7 @@ Temiz kurulumda trainer'ın kopyalanmasını atlamak için trainer sorusuna **N*
 
 | Eylem | Klavye | Kumanda (Xbox / XInput) |
 | :--- | :--- | :--- |
-| **VISE Menü'yü Aç / Kapat** | `F4` veya `Insert` | `RB + D-Pad Sol` *(Ayarlar'dan değiştirilebilir)* |
+| **VISE Menü'yü Aç / Kapat** | `Insert` *(temiz kurulum)* veya `F4` *(güncelleme)* | `RB + D-Pad Sol` *(Ayarlar'dan değiştirilebilir)* |
 | **Gezin** | `Ok Tuşları` veya `Numpad 8 / 2 / 4 / 6` | `D-Pad` |
 | **Seç / Aç-Kapat** | `Enter` veya `Numpad 5` | `A` |
 | **Geri** | `Backspace` veya `Numpad 0` | `B` |
@@ -203,17 +209,17 @@ Tasarım ayrıntıları, ömür kuralları ve GTA VI motor iç yapıları için 
 VISE'ı güvenle kurmak, runner sağlığını ve `vise.log` dosyasını tanılamak, eklentileri/betikleri açıp kapatmak, yeni bir mod iskeleti oluşturmak, `1.0.2.1` native/varlık kataloglarında çevrimdışı arama yapmak (`lookup`) veya Luau betiklerini sıkı biçimde doğrulamak (`validate`) için sıfır bağımlılıklı Python 3 CLI'ını (`vise-manage.ps1` / `vise-manage.sh` üzerinden `scripts/vise-manage.py`) kullanın — [docs/installer-cli.md](docs/installer-cli.md) ve [docs/getting-started.md](docs/getting-started.md) dosyalarına bakın:
 
 ```powershell
-# Windows (ReVIctory / Vesper) — kurulumu önizleyin, kurun, tanılayın ve native'leri çevrimdışı arayın
-.\scripts\vise-manage.ps1 install  --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-0.5.0-windows-x64.zip --dry-run
-.\scripts\vise-manage.ps1 install  --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-0.5.0-windows-x64.zip
-.\scripts\vise-manage.ps1 doctor   --target "F:\gta6\ReVIctory"
+# Windows (VODKA / LarpCity / DILIH / ReVIctory) — kurulumu önizleyin, kurun, tanılayın ve native'leri çevrimdışı arayın
+.\scripts\vise-manage.ps1 install  --target "F:\gta6\VODKA" --bundle .\VISE-Runner-Bundle-0.6.0-windows-x64.zip --dry-run
+.\scripts\vise-manage.ps1 install  --target "F:\gta6\VODKA" --bundle .\VISE-Runner-Bundle-0.6.0-windows-x64.zip
+.\scripts\vise-manage.ps1 doctor   --target "F:\gta6\VODKA"
 .\scripts\vise-manage.ps1 lookup   SET_PLAYER_WANTED_LEVEL
 .\scripts\vise-manage.ps1 validate --strict --check
 ```
 
 ```bash
-# Linux (xmem / Linux Vesper) — tarball'ı kurun, tanılamayı çalıştırın ve başlatın
-./scripts/vise-manage.sh install --target /opt/xmem --bundle ./VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz
+# Linux (PengVIn / xmem / Linux Vesper) — tarball'ı kurun, tanılamayı çalıştırın ve başlatın
+./scripts/vise-manage.sh install --target /opt/xmem --bundle ./VISE-Linux-Runner-Bundle-0.6.0-linux-x64.tar.gz
 ./scripts/vise-manage.sh doctor  --target /opt/xmem
 LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlett_master.exe
 ```

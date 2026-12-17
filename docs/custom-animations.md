@@ -41,14 +41,19 @@ shorter list than `frames` is resampled across the clip.
 }
 ```
 
-Track kinds:
+Track kinds. `format` is the third dword of each track record (bone hash,
+track-kind hash, format). It is the DOF format, separate from the channel kind
+that stores samples.
 
-| kind | components | static channel | moving channel |
-| :-- | :-- | :-- | :-- |
-| `boneRotation` | quaternion x, y, z, w | kind 0, three floats, `w` rebuilt so it stays `>= 0` | kind 4 for x, y, z + kind 7 derived `w` |
-| `boneTranslation` | vec3 | kind 2, one float per component | kind 4 |
-| `boneScale` | vec3 | kind 2 | kind 4 |
-| `genericControl` | one float | kind 2 | kind 4 |
+| kind | format | components | static channel | moving channel |
+| :-- | :-- | :-- | :-- | :-- |
+| `boneRotation` | `0` | quaternion x, y, z, w | kind 0, three floats, `w` rebuilt so it stays `>= 0` | kind 4 for x, y, z + kind 7 derived `w` |
+| `boneTranslation` | `2` | vec3 | kind 2, one float per component | kind 4 |
+| `boneScale` | `2` | vec3 | kind 2 | kind 4 |
+| `genericControl` | `4` | one float | kind 2 | kind 4 |
+
+`genericControl` (track-kind hash `0x2DEEFADD`) requires format `4`. That is
+the stock DOF layout the game reads for a single float control.
 
 A constant track is stored static. A track whose values change uses 12-bit
 kind 4 (`value = bits * quantum + offset`). Kinds 3, 6, and 9 are not written.
@@ -57,11 +62,26 @@ Several blocks repeat the last frame of block N as frame 0 of block N+1
 (`sum(block.frames) == anim.frames + blockCount - 1`). One dictionary stays on
 the simple RSC8 page (`<= 0xFFF0` system bytes).
 
-`--buckets 11` (the default) files nodes at `hash % 11`, matching the bucket
-count of the shipping dictionaries. `--buckets 1` puts every clip in bucket 0.
-Tracks are sorted ascending by bone hash within each track kind, and every
-emitted `.zcd` includes a `pgBasePageMap` placeholder at `+0x08` so
-`ClipStore` can safely unload and evict the dictionary on `REMOVE_ANIM_DICT`.
+`--buckets 11` (the default) matches the bucket count of the shipping
+dictionaries. Each clip node is filed at the verified 64-bit slot
+
+```text
+((dict_hash << 32) | clip_hash) % bucket_count
+```
+
+`dict_hash` is the Jenkins hash of the dictionary stem. `clip_hash` is the
+Jenkins hash of the clip name. Both fold ASCII A-Z. A node filed from
+`clip_hash` alone can land on another chain. `GetClip` then returns null, the
+game reports `Anim did not start`, and the ped stays in the A-pose. `--buckets 1`
+puts every clip in bucket 0, which still matches the formula. Animation
+dictionary nodes on the `dict-0` side store `0` in the high half, so their
+slot is `anim_hash % bucket_count`.
+
+Tracks are sorted ascending by bone hash within each track kind. Every emitted
+`.zcd` requires a `pgBasePageMap` at dictionary `+0x08` (one virtual page, the
+placeholder is `0x20` bytes). `pgBase::Place` skips the map when that pointer
+is null, and `ClipStore` then dereferences null on `REMOVE_ANIM_DICT` while
+unloading the dictionary.
 
 ## Compile and check
 
@@ -76,8 +96,10 @@ py -I scripts/stream-anim/mrf_inspect.py <runner>/mods/stream/addon/graph.mrf
 `--smoke` writes `addon/vise_anim_smoke.zcd`: `static_pose` (identity on
 `skel_root`) and `wave_test` (a kind-4 + kind-7 arm wave on `skel_r_clavicle`,
 `skel_r_upperarm`, `skel_r_forearm`, and `skel_r_hand`). `zcd_inspect.py` checks
-the RSC8 version nibble `0x41`, `pgBasePageMap` (`+0x08`), virtual pointers,
-bucket lists, and the one-frame block overlap. `mrf_inspect.py`
+the RSC8 version nibble `0x41`, a non-null `pgBasePageMap` at `+0x08`, virtual
+pointers, bucket lists (each clip node must sit at
+`((dict_hash << 32) | clip_hash) % bucket_count`), and the one-frame block
+overlap. `mrf_inspect.py`
 accepts only raw `MoVE` version 19 and requires the parse to end with
 `leftover == 0`. Either tool prints `--json` and returns a non-zero status on
 a bad file. `--raw` on `zcd_inspect.py` reads a decoded `.#cd` system image.

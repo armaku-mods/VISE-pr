@@ -24,6 +24,10 @@ public:
     static constexpr std::size_t max_draw_commands = 8192u;
     static constexpr std::size_t max_notifications = 5u;
     static constexpr std::size_t max_textures = 1024u;
+    // Live memory-backed images (createTextureFromPixels). Oldest last-use is dropped.
+    static constexpr std::size_t max_memory_textures = 64u;
+    static constexpr int max_pixel_edge = 4096;
+    static constexpr uint64_t max_pixel_count = 16ull * 1024ull * 1024ull;
 
     using DrawImageFn = int (VISE_CALL *)(void* ctx, vise_str_view_t utf8_path,
                                           float x, float y, float w, float h,
@@ -82,6 +86,11 @@ public:
         std::string resolved_utf8;
         uint32_t width = 0u;
         uint32_t height = 0u;
+        // True when the id was created from a pixel buffer, not a file path.
+        bool memory = false;
+        // Straight RGBA8, row-major, width * height * 4. Empty for file textures.
+        std::vector<uint8_t> pixels;
+        uint64_t last_used = 0u;
     };
 
     struct Stats {
@@ -117,6 +126,22 @@ public:
     // Resolved UTF-8 path of a registered texture, or an empty string.
     std::string texture_path(uint32_t texture_id) const;
 
+    // Premultiplied BGRA (0xAARRGGBB) -> straight RGBA8.
+    // Un-premultiplies when 0 < A < 255 and clamps each channel to 255.
+    static void bgra_premul_to_rgba8(uint32_t bgra, uint8_t rgba[4]) noexcept;
+
+    // Copies the buffer. Returns a 1-based id, or -1 on reject / allocation failure.
+    // Ids come from the same counter as file textures and are never 0.
+    int create_texture_from_pixels(const uint32_t* bgra, int width, int height) noexcept;
+    // Replaces pixels and dimensions. Fails for unknown ids and file-backed ids.
+    bool update_memory_texture(uint32_t texture_id, const uint32_t* bgra, int width, int height) noexcept;
+    // Drops a memory texture and its pixel copy. File-backed ids are left registered.
+    bool release_texture(uint32_t texture_id) noexcept;
+    bool texture_is_memory(uint32_t texture_id) const noexcept;
+    // Copies straight RGBA8 out. Returns false when the id is missing or file-backed.
+    bool copy_memory_pixels(uint32_t texture_id, std::vector<uint8_t>& rgba,
+                            uint32_t& width, uint32_t& height) const noexcept;
+
     void push_notification(std::string_view utf8, int32_t duration_ms = 4500) noexcept;
 
     void render(const vise_draw_api_v1* draw,
@@ -134,6 +159,10 @@ public:
 private:
     bool push(DrawCommand&& cmd) noexcept;
     static void unpack_rgba(uint32_t rgba, float& r, float& g, float& b, float& a) noexcept;
+    static bool decode_bgra_premul(const uint32_t* bgra, int width, int height,
+                                   std::vector<uint8_t>& rgba, uint32_t& out_w, uint32_t& out_h);
+    void evict_memory_textures_locked();
+    void touch_memory_locked(std::vector<TextureRecord>::iterator it) noexcept;
 
     mutable std::mutex mutex_;
     std::vector<DrawCommand> pending_;
@@ -141,6 +170,15 @@ private:
     std::vector<Notification> notifications_;
     std::vector<TextureRecord> textures_;
     uint32_t next_texture_id_ = 1u;
+    uint64_t memory_use_stamp_ = 0u;
 };
+
+// vicehook_dll.cpp keeps runtime() in an anonymous namespace. The pixel exports
+// in vh_pixel_textures.cpp call this accessor. The DLL must define it:
+//   namespace vise::compat {
+//   CompatOverlayState& vicehook_live_overlay() noexcept { return runtime().overlay; }
+//   }
+// and releaseTexture should also call overlay.release_texture(id) so the copy is freed.
+CompatOverlayState& vicehook_live_overlay() noexcept;
 
 } // namespace vise::compat

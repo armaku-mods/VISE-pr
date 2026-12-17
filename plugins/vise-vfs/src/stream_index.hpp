@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -46,6 +47,142 @@ inline constexpr uint32_t kMoveVersion19           = 19u;
 
 [[nodiscard]] inline constexpr bool is_mount_only_stream_type(uint32_t type_id) noexcept {
     return type_id == kStaticBoundsFileTypeId || type_id == kMapDataFileTypeId;
+}
+
+[[nodiscard]] inline bool is_map_loose_ext(std::string_view ext) noexcept {
+    return anim_detail::ext_is(ext, "zmap") || anim_detail::ext_is(ext, "zbn");
+}
+
+// StaticBoundsStore expects RSC8 version 0x2F. CMapData keeps its own version
+// but always stores a nonzero name hash64 at system +0x10.
+inline constexpr uint32_t kStaticBoundsResourceVersion = 0x2Fu;
+
+struct MapLooseValidate {
+    bool ok = false;
+    const char* reason = "map stream rejected";
+    uint32_t resource_version = 0u;
+    uint64_t name_hash64 = 0u;
+};
+
+[[nodiscard]] inline MapLooseValidate validate_map_loose_file(std::string_view utf8_path,
+                                                              std::string_view ext) {
+    MapLooseValidate out{};
+    if (!is_map_loose_ext(ext)) {
+        out.ok = true;
+        out.reason = nullptr;
+        return out;
+    }
+    const bool bounds = anim_detail::ext_is(ext, "zbn");
+    const char* small = bounds ? "zbn: file smaller than 16 bytes" : "zmap: file smaller than 16 bytes";
+    const char* magic = bounds ? "zbn: missing RSC8 magic" : "zmap: missing RSC8 magic";
+    const char* truncated = bounds ? "zbn: file truncated before RSC8 pages"
+                                   : "zmap: file truncated before RSC8 pages";
+    const std::filesystem::path path(
+        std::u8string(reinterpret_cast<const char8_t*>(utf8_path.data()), utf8_path.size()));
+    const auto file = anim_detail::read_file_prefix(path, 16u + 0x18u);
+    if (!file.ok) {
+        out.reason = file.reason != nullptr ? file.reason : small;
+        return out;
+    }
+    if (file.bytes.size() < 16u || file.file_size < 16u) {
+        out.reason = small;
+        return out;
+    }
+    uint32_t mag = 0u;
+    uint32_t ver = 0u;
+    uint32_t sys_flags = 0u;
+    uint32_t gfx_flags = 0u;
+    if (!anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 0u, mag) || mag != kRsc8Magic) {
+        out.reason = magic;
+        return out;
+    }
+    if (!anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 4u, ver) ||
+        !anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 8u, sys_flags) ||
+        !anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 12u, gfx_flags)) {
+        out.reason = small;
+        return out;
+    }
+    const uint32_t version = anim_detail::rsc_nibble_version(sys_flags, gfx_flags);
+    if (static_cast<uint8_t>(ver & 0xFFu) != static_cast<uint8_t>(version) || version == 0u) {
+        out.reason = bounds ? "zbn: RSC8 version nibbles do not match the version byte"
+                            : "zmap: RSC8 version nibbles do not match the version byte";
+        return out;
+    }
+    if (bounds && version != kStaticBoundsResourceVersion) {
+        out.reason = "zbn: RSC8 version is not 47";
+        return out;
+    }
+    const uint32_t sys_size = sys_flags & 0x7FFFFFF0u;
+    const uint32_t gfx_size = gfx_flags & 0xFFFFFFF0u;
+    if (sys_size < 0x18u) {
+        out.reason = bounds ? "zbn: system page smaller than 24 bytes" : "zmap: system page smaller than 24 bytes";
+        return out;
+    }
+    if (!anim_detail::rsc_pages_fit(file.file_size, sys_size, gfx_size)) {
+        out.reason = truncated;
+        return out;
+    }
+    if (!bounds) {
+        if (file.bytes.size() < 16u + 0x18u) {
+            out.reason = truncated;
+            return out;
+        }
+        uint64_t name_hash = 0u;
+        if (!anim_detail::read_u64(file.bytes.data(), file.bytes.size(), 16u + 0x10u, name_hash) ||
+            name_hash == 0u) {
+            out.reason = "zmap: name hash64 at system +0x10 is zero";
+            return out;
+        }
+        out.name_hash64 = name_hash;
+    }
+    out.ok = true;
+    out.reason = nullptr;
+    out.resource_version = version;
+    return out;
+}
+
+// Header check plus the clip dictionary walk. A bad table is skipped before
+// RawStreamer so ClipStore never places it.
+[[nodiscard]] inline AnimValidateResult validate_zcd_clip_dictionary(std::string_view utf8_path) {
+    std::vector<uint8_t> sys;
+    const char* reason = nullptr;
+    if (!load_zcd_system_image(utf8_path, sys, reason)) {
+        return anim_detail::reject(reason != nullptr ? reason : "zcd: file is unreadable");
+    }
+    const auto parsed = parse_zcd_system_image(sys.data(), sys.size(), "clip", 0u);
+    if (!parsed.ok) {
+        return anim_detail::reject(parsed.reason != nullptr ? parsed.reason : "zcd: clip table rejected");
+    }
+    AnimValidateResult out{};
+    out.ok = true;
+    out.reason = nullptr;
+    out.sys_size = static_cast<uint32_t>(sys.size());
+    return out;
+}
+
+// Returns nullptr when the loose file may be handed to RawStreamer.
+[[nodiscard]] inline const char* preflight_stream_file(std::string_view utf8_path,
+                                                       std::string_view ext) {
+    if (is_animation_loose_ext(ext)) {
+        const AnimValidateResult pre = validate_animation_loose_file(utf8_path, ext);
+        if (!pre.ok) {
+            return pre.reason != nullptr ? pre.reason : "animation stream rejected";
+        }
+        if (anim_detail::ext_is(ext, "zcd")) {
+            const AnimValidateResult deep = validate_zcd_clip_dictionary(utf8_path);
+            if (!deep.ok) {
+                return deep.reason != nullptr ? deep.reason : "zcd: clip table rejected";
+            }
+        }
+        return nullptr;
+    }
+    if (is_map_loose_ext(ext)) {
+        const MapLooseValidate pre = validate_map_loose_file(utf8_path, ext);
+        if (!pre.ok) {
+            return pre.reason != nullptr ? pre.reason : "map stream rejected";
+        }
+    }
+    return nullptr;
 }
 
 [[nodiscard]] inline bool valid_stream_index(uint32_t index) noexcept {
@@ -137,9 +274,12 @@ struct StreamScanStats {
     std::size_t skipped_symlinks = 0u;
     std::size_t skipped_long_paths = 0u;
     std::size_t skipped_invalid_paths = 0u;
+    std::size_t skipped_stem_collisions = 0u;
     std::uintmax_t total_bytes = 0u;
     bool root_exists = false;
     bool hit_file_limit = false;
+    // "stem.ext kept 'winner' skipped 'loser'" — first sorted path wins.
+    std::vector<std::string> stem_collisions;
 };
 
 struct StreamCounters {
@@ -542,7 +682,6 @@ public:
                 std::error_code size_ec;
                 const std::uintmax_t fsize = dir_entry.file_size(size_ec);
                 const std::uintmax_t valid_size = size_ec ? 0u : fsize;
-                stream_detail::add_bytes_saturating(stats.total_bytes, valid_size);
 
                 StreamEntry item{};
                 item.local_utf8_path = std::move(utf8_local);
@@ -564,6 +703,46 @@ public:
                   [](const StreamEntry& a, const StreamEntry& b) {
                       return a.local_utf8_path < b.local_utf8_path;
                   });
+
+        // Same lowered stem+ext from two packs (packA/foo.zcd and packB/foo.zcd).
+        // The lexicographically first path wins; the rest are skipped and named.
+        {
+            std::unordered_map<std::string, std::size_t> winners;
+            std::vector<StreamEntry> unique;
+            unique.reserve(next_entries.size());
+            winners.reserve(next_entries.size());
+            for (auto& item : next_entries) {
+                std::string ident;
+                ident.reserve(item.stem.size() + item.ext.size() + 1u);
+                ident.append(item.stem);
+                ident.push_back('\n');
+                ident.append(item.ext);
+                const auto found = winners.find(ident);
+                if (found != winners.end()) {
+                    ++stats.skipped_stem_collisions;
+                    if (stats.stem_collisions.size() < 32u) {
+                        const auto& kept = unique[found->second].local_utf8_path;
+                        std::string note;
+                        note.reserve(item.stem.size() + item.ext.size() + kept.size() +
+                                     item.local_utf8_path.size() + 24u);
+                        note.append(item.stem);
+                        note.push_back('.');
+                        note.append(item.ext);
+                        note.append(" kept '");
+                        note.append(kept);
+                        note.append("' skipped '");
+                        note.append(item.local_utf8_path);
+                        note.push_back('\'');
+                        stats.stem_collisions.push_back(std::move(note));
+                    }
+                    continue;
+                }
+                winners.emplace(std::move(ident), unique.size());
+                stream_detail::add_bytes_saturating(stats.total_bytes, item.file_size);
+                unique.push_back(std::move(item));
+            }
+            next_entries.swap(unique);
+        }
 
         stats.file_count = next_entries.size();
 
@@ -1189,17 +1368,12 @@ public:
             if (entry.state != StreamEntryState::Pending) {
                 continue;
             }
-            if (is_animation_loose_ext(entry.ext)) {
-                const AnimValidateResult pre = validate_animation_loose_file(entry.local_utf8_path, entry.ext);
-                if (!pre.ok) {
-                    index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
-                    index_->record_bind_failure();
-                    ++failed;
-                    emit_log(StreamEventKind::BindFailed,
-                             entry.local_utf8_path.c_str(),
-                             pre.reason != nullptr ? pre.reason : "animation stream rejected");
-                    continue;
-                }
+            if (const char* rejected = preflight_stream_file(entry.local_utf8_path, entry.ext)) {
+                index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index_->record_bind_failure();
+                ++failed;
+                emit_log(StreamEventKind::BindFailed, entry.local_utf8_path.c_str(), rejected);
+                continue;
             }
             StreamAssetMeta meta{};
             const uint16_t raw_idx = backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);

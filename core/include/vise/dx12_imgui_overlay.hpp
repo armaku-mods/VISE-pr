@@ -62,6 +62,94 @@ constexpr Dx12PresentEntry classify_dx12_present_entry(uint32_t depth,
     return Dx12PresentEntry::cycle_break;
 }
 
+// D3D12 texture dimension limit. Larger client or backbuffer extents show up
+// when a minimized or Alt-Tabbed window reports a bogus rect.
+inline constexpr uint32_t kOverlayMaxClientExtent = 16384u;
+
+enum class Dx12ClientSizeKind {
+    usable,
+    minimized,
+    bogus,
+};
+
+struct Dx12ClientSize {
+    Dx12ClientSizeKind kind = Dx12ClientSizeKind::bogus;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+// 0 or negative is a minimized / cloaked client. Anything above the texture
+// limit is rejected so a virtual-screen glitch cannot size the overlay.
+constexpr Dx12ClientSize classify_overlay_client_size(int64_t width, int64_t height) noexcept
+{
+    if (width <= 0 || height <= 0)
+        return {Dx12ClientSizeKind::minimized, 0u, 0u};
+    if (width > static_cast<int64_t>(kOverlayMaxClientExtent) ||
+        height > static_cast<int64_t>(kOverlayMaxClientExtent))
+        return {Dx12ClientSizeKind::bogus, 0u, 0u};
+    return {Dx12ClientSizeKind::usable,
+            static_cast<uint32_t>(width),
+            static_cast<uint32_t>(height)};
+}
+
+constexpr Dx12ClientSize classify_overlay_client_size(double width, double height) noexcept
+{
+    const bool non_finite = (width != width) || (height != height);
+    if (non_finite || width > 1.0e12 || height > 1.0e12 || width < -1.0e12 || height < -1.0e12)
+        return {Dx12ClientSizeKind::bogus, 0u, 0u};
+    return classify_overlay_client_size(static_cast<int64_t>(width), static_cast<int64_t>(height));
+}
+
+// DXGI documents 0 as "keep the current buffer count" (Frame Generation / Streamline
+// passes 0 or flips between 2 and 3+). 0 means the count cannot be used.
+constexpr uint32_t resolve_swapchain_buffer_count(uint32_t requested,
+                                                  uint32_t current,
+                                                  uint32_t limit) noexcept
+{
+    const uint32_t count = (requested == 0u) ? current : requested;
+    if (count == 0u || count > limit)
+        return 0u;
+    return count;
+}
+
+constexpr bool is_dxgi_device_lost(HRESULT hr) noexcept
+{
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+// torn_down + same device stays quiet. A different device may initialize again.
+enum class Dx12DeviceLossAction {
+    none,
+    teardown_once,
+    stay_down,
+    allow_reinit,
+};
+
+constexpr Dx12DeviceLossAction classify_dx12_device_loss(HRESULT hr,
+                                                         bool torn_down,
+                                                         bool same_device) noexcept
+{
+    if (!torn_down)
+        return is_dxgi_device_lost(hr) ? Dx12DeviceLossAction::teardown_once
+                                       : Dx12DeviceLossAction::none;
+    if (same_device)
+        return Dx12DeviceLossAction::stay_down;
+    return Dx12DeviceLossAction::allow_reinit;
+}
+
+// True when the swap chain's output window was replaced or destroyed.
+constexpr bool should_retarget_output_window(bool have_current,
+                                             bool current_is_window,
+                                             bool same_hwnd) noexcept
+{
+    if (!have_current || !current_is_window)
+        return true;
+    return !same_hwnd;
+}
+
 // C-ABI-compatible UI draw bridge backed by Dear ImGui.
 // Can be passed to plugins (e.g. vise-luau.asi) so they can render custom
 // windows, widgets, and screen-space HUD elements without linking ImGui.
@@ -379,6 +467,9 @@ private:
     void on_present(IDXGISwapChain* swap_chain) noexcept;
     void on_before_resize() noexcept;
     void on_after_resize_succeeded() noexcept;
+    void handle_device_lost(HRESULT hr) noexcept;
+    void retarget_output_window(HWND hwnd) noexcept;
+    bool accept_backbuffer_extent(uint32_t width, uint32_t height) noexcept;
     LRESULT handle_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 
     HRESULT initialize_renderer(IDXGISwapChain3* swap_chain,
@@ -524,6 +615,11 @@ private:
     std::mutex compat_layer_mutex_{};       // one picture handed over at a time
     std::vector<uint8_t> compat_layer_spare_{};
     std::atomic<uint32_t> compat_layer_id_{0u};
+
+    std::atomic<bool> device_lost_{false};
+    std::atomic<bool> device_lost_noted_{false};
+    Microsoft::WRL::ComPtr<ID3D12Device> lost_device_{};
+    std::atomic<bool> extent_rejected_noted_{false};
 
     std::atomic<bool> installed_{false};
     std::atomic<bool> renderer_ready_{false};

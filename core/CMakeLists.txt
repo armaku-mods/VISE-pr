@@ -1,4 +1,5 @@
 add_library(vise_offline_core STATIC
+    src/anim_pose.cpp
     src/call_hook.cpp
     src/code_locator.cpp
     src/core_config.cpp
@@ -10,6 +11,7 @@ add_library(vise_offline_core STATIC
     src/log_history.cpp
     src/log_writer.cpp
     src/map_shapes.cpp
+    src/perf_budget.cpp
     src/swf_raster.cpp
     src/game_ui.cpp
     src/map_rows.cpp

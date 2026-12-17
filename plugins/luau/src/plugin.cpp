@@ -1300,7 +1300,9 @@ public:
     void release_gameui_entries() noexcept;
     void release_gameui_text_keys() noexcept;
     void release_gameui_text_sets() noexcept;
+    void release_gameui_settings_sections() noexcept;
     void release_gameui_settings_rows() noexcept;
+    void release_owned_notices() noexcept;
     void release_gameui_pictures() noexcept;
     // `teardown` drops a handle even when clear returns false: the script is
     // going away and nothing will retry it. Unload keeps a failed handle so the
@@ -1720,6 +1722,8 @@ private:
     int clip_stack_depth_ = 0;
     int clip_stack_floor_ = 0;
     std::vector<uint32_t> owned_canvases_;
+    // Notice and raw HUD message ids. Both are taken down with notice_cancel.
+    std::vector<uint32_t> owned_notices_;
     std::vector<uint32_t> owned_prompts_;
     std::vector<uint32_t> owned_pause_rows_;
     std::vector<uint32_t> owned_groups_;
@@ -1759,6 +1763,9 @@ private:
         uint32_t id = 0u;
     };
     std::vector<OwnedSettingsRow> owned_settings_rows_;
+    // Settings sections this script added. The core keeps one live section;
+    // unload removes whichever of these ids is still that section.
+    std::vector<uint32_t> owned_settings_sections_;
     std::vector<uint64_t> texture_sets_used_; // game texture sets this script asked for
     vise_status_t release_texture_set(uint64_t key, bool discard) noexcept;
     std::map<uint32_t, uint32_t> gameui_text_keys_;
@@ -1878,7 +1885,10 @@ void* Script::allocate(void* userdata, void* block, std::size_t old_size,
                        std::size_t new_size) noexcept
 {
     auto& self = *static_cast<Script*>(userdata);
-    const auto retained = self.used_ - (block ? old_size : 0);
+    // A bad old_size must not wrap used_ and pin the script over budget forever.
+    std::size_t retained = self.used_;
+    if (block != nullptr)
+        retained = old_size >= self.used_ ? 0u : self.used_ - old_size;
     if (new_size == 0) {
         std::free(block);
         self.used_ = retained;
@@ -4430,10 +4440,10 @@ bool Script::invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>&
         error = std::move(ctx.error);
     }
     lua_settop(vm, saved_top);
-    if (!same_script) {
+    // A caught export error must not leave the caller's budget flag stuck.
+    allocation_denied_ = prev_alloc_denied;
+    if (!same_script)
         interrupts_ = prev_interrupts;
-        allocation_denied_ = prev_alloc_denied;
-    }
     return status == LUA_OK && error.empty();
 }
 
@@ -5273,10 +5283,11 @@ void Script::invoke_event_listener(int fn_ref, const vise::luau::DataValue& payl
     if (status != LUA_OK)
         report(vm, "Luau event handler failed");
     lua_settop(vm, saved_top);
-    if (!same_script) {
+    // Same-script listeners share the interrupt budget, but a caught error
+    // must not leave allocation_denied_ set for the rest of the caller's tick.
+    allocation_denied_ = prev_alloc_denied;
+    if (!same_script)
         interrupts_ = prev_interrupts;
-        allocation_denied_ = prev_alloc_denied;
-    }
 }
 
 bool Script::invoke_timer_callback(int fn_ref)
@@ -5296,6 +5307,7 @@ bool Script::invoke_timer_callback(int fn_ref)
     if (status != LUA_OK)
         report(vm, "Luau timer failed");
     lua_settop(vm, saved_top);
+    allocation_denied_ = false;
     return status == LUA_OK;
 }
 
@@ -7399,12 +7411,20 @@ int Script::gameui_notice(lua_State* vm)
         lua_pushliteral(vm, "answers must be an array of at most 4 strings");
         return 2;
     }
+    auto& owned = script(vm).owned_notices_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
     const vise_status_t status =
         bridge->notice_show(bridge->ctx, kind, title, body, picture,
                             static_cast<float>(seconds),
                             answers.empty() ? nullptr : answers.data(),
                             static_cast<uint32_t>(answers.size()), &id);
+    if (status == VISE_OK && id != 0u)
+        owned.push_back(id);
     return push_gameui_id(vm, status, id);
 }
 
@@ -7432,12 +7452,20 @@ int Script::gameui_hud(lua_State* vm)
         lua_pushliteral(vm, "answers must be an array of at most 4 strings");
         return 2;
     }
+    auto& owned = script(vm).owned_notices_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
     const vise_status_t status =
         bridge->hud_show(bridge->ctx, type, title, body, picture,
                          static_cast<float>(seconds),
                          answers.empty() ? nullptr : answers.data(),
                          static_cast<uint32_t>(answers.size()), &id);
+    if (status == VISE_OK && id != 0u)
+        owned.push_back(id);
     return push_gameui_id(vm, status, id);
 }
 
@@ -7465,7 +7493,14 @@ int Script::gameui_cancel(lua_State* vm)
     if (!bridge->notice_cancel)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->notice_cancel(bridge->ctx, id));
+    const vise_status_t status = bridge->notice_cancel(bridge->ctx, id);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        auto& owned = script(vm).owned_notices_;
+        const auto it = std::find(owned.begin(), owned.end(), id);
+        if (it != owned.end())
+            owned.erase(it);
+    }
+    return push_gameui_ok(vm, status);
 }
 
 bool read_gameui_id(lua_State* vm, int index, uint32_t& id)
@@ -8208,8 +8243,60 @@ void Script::release_gameui_text_sets() noexcept
     gameui_text_sets_.clear();
 }
 
+void Script::release_owned_notices() noexcept
+{
+    if (owned_notices_.empty())
+        return;
+    std::vector<uint32_t> ids;
+    ids.swap(owned_notices_);
+    const auto* bridge = bound_gameui();
+    if (!bridge || !bridge->notice_cancel)
+        return;
+    for (const uint32_t id : ids) {
+        const vise_status_t status = bridge->notice_cancel(bridge->ctx, id);
+        if (status != VISE_OK && status != VISE_ERR_NOT_FOUND) {
+            try {
+                owned_notices_.push_back(id);
+            } catch (...) {
+            }
+        }
+    }
+}
+
+void Script::release_gameui_settings_sections() noexcept
+{
+    if (owned_settings_sections_.empty())
+        return;
+    std::vector<uint32_t> ids;
+    ids.swap(owned_settings_sections_);
+    const auto* bridge = bound_gameui();
+    if (!bridge || !bridge->settings_section_remove)
+        return;
+    for (std::size_t i = ids.size(); i-- > 0;) {
+        const uint32_t id = ids[i];
+        const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
+        if (status != VISE_OK && status != VISE_ERR_NOT_FOUND) {
+            try {
+                owned_settings_sections_.push_back(id);
+            } catch (...) {
+            }
+            continue;
+        }
+        std::erase_if(owned_settings_rows_, [id](const OwnedSettingsRow& row) {
+            return row.section == id;
+        });
+        if (!vm_)
+            continue;
+        for (auto& entry : gameui_setting_rows_) {
+            if (entry.section == id && entry.callback != LUA_NOREF)
+                lua_unref(vm_.get(), std::exchange(entry.callback, LUA_NOREF));
+        }
+    }
+}
+
 void Script::release_gameui_settings_rows() noexcept
 {
+    release_gameui_settings_sections();
     if (owned_settings_rows_.empty())
         return;
     std::vector<OwnedSettingsRow> rows;
@@ -8267,6 +8354,7 @@ void Script::release_gameui_entries() noexcept
     release_gameui_text_keys();
     release_gameui_text_sets();
     release_gameui_settings_rows();
+    release_owned_notices();
     release_gameui_pictures();
     if (runtime_ && vm_) {
         const auto& owners = runtime_->station_owners;
@@ -8819,8 +8907,16 @@ int Script::gameui_settings_section_add(lua_State* vm)
     if (!bridge->settings_section_add)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* name = luaL_checkstring(vm, 1);
+    auto& owned = script(vm).owned_settings_sections_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
     const vise_status_t status = bridge->settings_section_add(bridge->ctx, name, &id);
+    if (status == VISE_OK && id != 0u)
+        owned.push_back(id);
     return push_gameui_id(vm, status, id);
 }
 
@@ -8834,9 +8930,11 @@ int Script::gameui_settings_section_remove(lua_State* vm)
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
     if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        auto& self = script(vm);
+        std::erase_if(self.owned_settings_sections_, [id](uint32_t section) { return section == id; });
         // The core drops every row of a removed section. Forget those ids so
         // unload does not call settings_row_remove for rows that are already gone.
-        std::erase_if(script(vm).owned_settings_rows_, [id](const OwnedSettingsRow& row) {
+        std::erase_if(self.owned_settings_rows_, [id](const OwnedSettingsRow& row) {
             return row.section == id;
         });
         for (auto& entry : script(vm).gameui_setting_rows_) {

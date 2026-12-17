@@ -23,6 +23,30 @@ VISE includes an official, clean-room MIT compatibility layer so existing **Vice
 
 ---
 
+## Offline bundled Kerosene
+
+Windows runner bundles install Kerosene with no GitHub download at runtime. [`packaging/kerosene.json`](../packaging/kerosene.json) pins the tested `ACDevkit/Kerosene` release (`v0.12.1-alpha`, MIT, ViceHook ABI `0.10.1`) and its SHA-256. The release build downloads that asset once, rejects a hash mismatch, strips `ViceHook.dll`, `xinput1_4.dll`, `SDL3.dll`, and the self-updater, and packs the rest as `optional/kerosene.zip` beside `licenses/Kerosene.txt`.
+
+`Install-VISE.cmd` reads only that zip (or a local `-KeroseneZip` path). An `http://` or `https://` Kerosene URL is refused. The trainer picker offers **VISE Menu**, **Kerosene + VISE Menu**, **Kerosene only**, and **None**. Kerosene choices extract `plugins/Kerosene.asi` and `plugins/Kerosene/`, then bind those plugins to VISE's `ViceHook.dll` bridge so the pinned Kerosene build cannot drift ahead of the bridge. The installer writes `ViceHook.ini` with `reload_key=145` (Scroll Lock): Kerosene keeps `F4`, and VISE Menu keeps `Insert` on a fresh install.
+
+## `enable_overlay = true`
+
+ViceHook and Kerosene paint through VISE's DX12 overlay. `[vise]` in `vise.ini` must set `enable_overlay = true`. A new install writes that value. With `enable_overlay = false`, a ViceHook draw is skipped, `vise.log` records one warning, and `vise-manage doctor` warns when an enabled plugin imports `ViceHook.dll`.
+
+## Runner troubleshooting
+
+These loaders fight VISE's bridge or its present hook. See [Runner integration](runner-integration.md#7-offline-kerosene-overlays-and-runner-troubleshooting) for the same table next to the staging steps.
+
+| What you see | Cause | What to do |
+| :--- | :--- | :--- |
+| VODKA **Native mods** is on and VISE plugins never load, or an old menu still opens | **Native mods** drives VODKA's separate `mods/` loader. It does not host VISE's `plugins/` and `scripts/`. A leftover `bin\ViceHook.dll` or `bin\ViceMenu.asi` binds ahead of VISE's bridge. | Manage VISE from **Mods → VISE**. Leave **Native mods** for loose `mods/` files. Move `bin\ViceHook.dll` and `bin\ViceMenu.asi` out of `bin\` before launch. If `%APPDATA%\app.skuza.vodka\launcher-config.json` points at another folder, Play will not load this install. |
+| F4 and Insert open Bogdy Menu, or those files return after every launch | VIctory-Bogdy Launcher's **Mods** tab re-copies `mods/BogdyMenu.asi` and its own `mods/ViceHook.dll` while Bogdy Menu stays enabled. The marker is `.victory-launcher-bogdy-menu.txt` or the cache at `%LOCALAPPDATA%\VIctoryBogdy\mods\menu-bogdy`. Those files take F4 and Insert. | Turn **Bogdy Menu** off before Play. Interactive `Install-VISE.cmd` offers to move `mods/ViceHook.dll`, `mods/BogdyMenu.asi`, `mods/BogdyMenu`, and the marker into `mods_disabled_external/`. A non-interactive install needs `--disable-bundled-vicehook` (the same flag on `vise-manage install`). |
+| PengVIn Mods Manager starts the game and VISE is absent | The Mods Manager launch is separate from VISE's attach path. A Proton `run.sh` tree needs the Windows bundle and `xinput1_4` overrides. A native ELF tree needs `LD_PRELOAD` on the runner process. Mixing them loads the wrong runtime. | Proton: `./run.sh play 'WINEDLLOVERRIDES=mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d'` from the Windows bundle. Native ELF: `LD_PRELOAD="$PWD/libvise_core.so"` on the final `./pengvin` or `./xmem` only, from the Linux bundle. Do not export `LD_PRELOAD` into the Mods Manager's helper processes. `vise-manage doctor` warns when the bundle platform and the PengVIn mode disagree. |
+| VISE Menu is invisible, or the frame rate collapses, with ReShade | ReShade wraps DXGI and takes a separate D3D11 device, swap chain, or window. | VISE Menu detects ReShade (a loaded module, ReShade exports on `dxgi.dll` / `d3d12.dll` / `d3d11.dll`, or a runner-dir proxy plus `ReShade.ini` / `ReShade.log`) and switches to the in-process DX12 overlay (`OverlayDx12`). Force that path with `VISE_MENU_OVERLAY=dx12`. `VISE_MENU_OVERLAY=d3d11` is the manual override when ReShade is absent. Keep `enable_overlay = true` so Kerosene can still draw. |
+| The process dies inside Present with NVIDIA Streamline loaded | Streamline proxies `Present` and `Present1`. A hook that composites on every entry recurses until the stack overflows. | VISE counts Present depth on the calling thread. A nested Present, including Present calling Present1, skips a second overlay pass. A proxy cycle at depth 8 returns `S_OK`. `Present1` and `ResizeBuffers1` stay unhooked when they share a vtable slot with `Present` or `ResizeBuffers`, or when that slot already points at the detour. |
+
+---
+
 ## Architecture Overview
 
 Both bridges are implemented from scratch in MIT-licensed C++20. The ViceHook bridge uses VISE Core ABI 1.6 and the ScriptHook-VI bridge uses ABI 1.4 (`vise.h`).

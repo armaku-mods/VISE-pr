@@ -178,6 +178,18 @@ if(BUILD_TESTING)
 
     add_executable(vise_timecycle_vars_tests timecycle_vars_tests.cpp)
     target_link_libraries(vise_timecycle_vars_tests PRIVATE vise::offline_core)
+
+    add_executable(vise_anim_pose_tests anim_pose_tests.cpp)
+    target_link_libraries(vise_anim_pose_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_anim_pose_tests)
+    add_test(NAME vise.offline.core.anim_pose COMMAND vise_anim_pose_tests)
+    set_tests_properties(vise.offline.core.anim_pose PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_perf_budget_tests perf_budget_tests.cpp)
+    target_link_libraries(vise_perf_budget_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_perf_budget_tests)
+    add_test(NAME vise.offline.core.perf_budget COMMAND vise_perf_budget_tests)
+    set_tests_properties(vise.offline.core.perf_budget PROPERTIES TIMEOUT 15)
     vise_offline_warnings(vise_timecycle_vars_tests)
     add_test(NAME vise.offline.core.timecycle_vars COMMAND vise_timecycle_vars_tests)
     set_tests_properties(vise.offline.core.timecycle_vars PROPERTIES TIMEOUT 15)

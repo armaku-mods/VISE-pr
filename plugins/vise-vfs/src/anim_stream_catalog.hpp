@@ -306,6 +306,10 @@ struct FilePrefix {
         out.reason = "zcd: missing or out-of-range pgBasePageMap (+0x08)";
         return out;
     }
+    if (sys[page_map_off + 8u] == 0u) {
+        out.reason = "zcd: pgBasePageMap has no virtual pages";
+        return out;
+    }
     uint32_t dict_hash = 0u;
     if (!anim_detail::read_u32(sys, sys_size, 0x68u, dict_hash)) {
         out.reason = "zcd: dictionary hash is out of range";
@@ -328,14 +332,16 @@ struct FilePrefix {
         out.reason = nullptr;
         return out;
     }
+    if (bucket_count > static_cast<uint32_t>(kMaxClipBuckets)) {
+        out.reason = "zcd: clip bucket count is not plausible";
+        return out;
+    }
     std::size_t buckets_off = 0u;
     if (!vptr_to_off(buckets_ptr, sys_size, buckets_off)) {
         out.reason = "zcd: clip bucket table pointer is outside the system page";
         return out;
     }
-    const uint32_t walk = bucket_count > static_cast<uint32_t>(kMaxClipBuckets)
-                              ? static_cast<uint32_t>(kMaxClipBuckets)
-                              : bucket_count;
+    const uint32_t walk = bucket_count;
     const std::uint64_t table_bytes = static_cast<std::uint64_t>(walk) * 8ull;
     if (static_cast<std::uint64_t>(buckets_off) > static_cast<std::uint64_t>(sys_size) ||
         table_bytes > static_cast<std::uint64_t>(sys_size) - static_cast<std::uint64_t>(buckets_off)) {
@@ -608,16 +614,32 @@ inline void append_catalog_entry_json(std::string& out, const AnimCatalogEntry& 
     out += "]}";
 }
 
+struct AnimCatalogSnapshot {
+    uint64_t generation = 0u;
+    std::string json = "[]";
+};
+
 class AnimStreamCatalog {
 public:
+    AnimStreamCatalog() {
+        published_.store(std::make_shared<const AnimCatalogSnapshot>(), std::memory_order_release);
+    }
+
     void reset() {
         std::unique_lock lock(mutex_);
         entries_.clear();
         generation_.fetch_add(1u, std::memory_order_acq_rel);
+        publish_locked();
     }
 
+    // One published pair: the generation and the JSON bytes change together.
     [[nodiscard]] uint64_t generation() const noexcept {
-        return generation_.load(std::memory_order_acquire);
+        const auto snap = published_.load(std::memory_order_acquire);
+        return snap ? snap->generation : 0u;
+    }
+
+    [[nodiscard]] std::shared_ptr<const AnimCatalogSnapshot> published_snapshot() const noexcept {
+        return published_.load(std::memory_order_acquire);
     }
 
     void record(uint32_t file_type_id, std::string_view ext, std::string stem, uint32_t hash32,
@@ -694,6 +716,7 @@ public:
             }
         }
         generation_.fetch_add(1u, std::memory_order_acq_rel);
+        publish_locked();
     }
 
     [[nodiscard]] std::string entry_json(const AnimCatalogEntry& entry) const {
@@ -704,12 +727,13 @@ public:
     }
 
     [[nodiscard]] std::string snapshot_json() const {
-        std::shared_lock lock(mutex_);
-        return snapshot_json_locked();
+        const auto snap = published_snapshot();
+        return snap ? snap->json : std::string("[]");
     }
 
     [[nodiscard]] std::size_t copy_snapshot_json(char* out_buf, std::size_t out_cap) const {
-        const std::string json = snapshot_json();
+        const auto snap = published_snapshot();
+        const std::string_view json = snap ? std::string_view(snap->json) : std::string_view("[]");
         const std::size_t len = json.size();
         if (out_buf != nullptr && out_cap > 0u) {
             const std::size_t n = std::min(len, out_cap - 1u);
@@ -742,6 +766,14 @@ public:
     }
 
 private:
+    void publish_locked() {
+        auto snap = std::make_shared<AnimCatalogSnapshot>();
+        snap->generation = generation_.load(std::memory_order_relaxed);
+        snap->json = snapshot_json_locked();
+        published_.store(std::shared_ptr<const AnimCatalogSnapshot>(std::move(snap)),
+                         std::memory_order_release);
+    }
+
     [[nodiscard]] std::string snapshot_json_locked() const {
         std::string out;
         out.push_back('[');
@@ -763,4 +795,5 @@ private:
     mutable std::shared_mutex mutex_{};
     std::vector<AnimCatalogEntry> entries_{};
     std::atomic<uint64_t> generation_{0u};
+    std::atomic<std::shared_ptr<const AnimCatalogSnapshot>> published_{};
 };

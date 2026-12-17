@@ -2,8 +2,8 @@
 """VISE One-Command Installer, Diagnostics Doctor & Mod Manager CLI.
 
 Zero-dependency Python 3 standard library tool for installing, diagnosing,
-and managing VISE plugins and Luau scripts on Windows (ReVIctory/Vesper)
-and Linux (PengVIn/xmem/Linux Vesper).
+and managing VISE plugins, Luau scripts, and .vmod packages on Windows
+(ReVIctory/Vesper) and Linux (PengVIn/xmem/Linux Vesper).
 """
 
 from __future__ import annotations
@@ -163,6 +163,14 @@ WINDOWS_RESERVED_NAMES = frozenset(
 MANIFEST_FILE_NAME = ".vise-manage-manifest.json"
 MANIFEST_SCHEMA = "vise.manage-manifest.v1"
 WINDOWS_INSTALL_RECORD = ".vise-install-manifest.json"
+VMOD_SCHEMA = "vise.vmod.v1"
+VMOD_MANIFEST_FILE_NAME = ".vise-mods-manifest.json"
+VMOD_MANIFEST_SCHEMA = "vise.mods-manifest.v1"
+VMOD_PACK_SCHEMA = "vise.vmod-pack.v1"
+VMOD_INSTALL_SCHEMA = "vise.vmod-install.v1"
+VMOD_LIST_SCHEMA = "vise.vmod-list.v1"
+VMOD_VERIFY_SCHEMA = "vise.vmod-verify.v1"
+VMOD_REMOVE_SCHEMA = "vise.vmod-remove.v1"
 TRAINER_PLUGIN = "plugins/vise-menu.asi"
 VODKA_NON_RUNNER_EXES = ("vodka-launcher.exe", "vodka-setup.exe")
 
@@ -8101,6 +8109,994 @@ def cmd_mnk(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# .vmod packages (pack / install / list / verify / remove)
+# ---------------------------------------------------------------------------
+
+MAX_VMOD_JSON_BYTES = 1024 * 1024
+MAX_VMOD_MANIFEST_BYTES = 2 * 1024 * 1024
+MAX_VMOD_ID_LEN = 64
+MAX_VMOD_TEXT_LEN = 120
+MAX_VMOD_DEPENDS = 32
+_VMOD_METADATA_NAME = "vmod.json"
+_VMOD_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_VMOD_VERSION_RE = re.compile(r"^[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}$")
+_VMOD_FORBIDDEN_BASENAMES = frozenset({"xinput1_4.dll", "vicehook.dll", "vise_core.dll"})
+_VMOD_SOURCE_KEYS = frozenset({
+    "schema",
+    "id",
+    "name",
+    "version",
+    "author",
+    "min_vise_version",
+    "depends",
+    "files",
+})
+_VMOD_RECORD_KEYS = frozenset({
+    "id",
+    "name",
+    "version",
+    "author",
+    "min_vise_version",
+    "depends",
+    "files",
+})
+_VMOD_WIN_ILLEGAL = frozenset('?*"<>|')
+
+
+def _is_reparse_point(path: Path) -> bool:
+    """True for a symlink or a Windows junction. Junctions are not symlinks on 3.8."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is None:
+        return False
+    try:
+        return bool(is_junction())
+    except OSError:
+        return False
+
+
+def _reject_reparse(path: Path) -> None:
+    if _is_reparse_point(path):
+        raise CliError(f"Refusing to follow symlink inside managed directory: '{path}'.")
+
+
+def _canonical_json(data: Any) -> bytes:
+    try:
+        text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        return text.encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise CliError(f"Could not encode JSON: {exc}") from exc
+
+
+def _load_json_object(raw: bytes, label: str, *, max_bytes: int) -> Dict[str, Any]:
+    if len(raw) > max_bytes:
+        raise CliError(f"{label} exceeds maximum allowed size ({max_bytes} bytes).")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise CliError(f"{label} must be UTF-8 without a BOM.")
+    if b"\x00" in raw:
+        raise CliError(f"{label} must not contain NUL bytes.")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CliError(f"{label} must be UTF-8.") from exc
+
+    def pairs(items: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for key, value in items:
+            if key in obj:
+                raise CliError(f"Duplicate key '{key}' in {label}.")
+            obj[key] = value
+        return obj
+
+    try:
+        data = json.loads(text, object_pairs_hook=pairs)
+    except CliError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise CliError(f"{label} is not valid JSON: {exc.msg}.") from exc
+    except RecursionError as exc:
+        raise CliError(f"{label} is nested too deeply.") from exc
+    if not isinstance(data, dict):
+        raise CliError(f"{label} root must be a JSON object.")
+    return data
+
+
+def _vmod_payload_block_reason(rel: str) -> Optional[str]:
+    """Why rel cannot ship inside a .vmod, or None when it is an allowed payload."""
+    if not rel.isascii():
+        return "path must be ASCII"
+    if any(ch in _VMOD_WIN_ILLEGAL for ch in rel):
+        return "path contains characters Windows cannot store"
+    parts = rel.split("/")
+    if any(part.startswith(".") for part in parts):
+        return "hidden path segments are not mod payloads"
+    low_base = parts[-1].lower()
+    if low_base in _VMOD_FORBIDDEN_BASENAMES:
+        return f"foreign core file '{parts[-1]}' is not a mod payload"
+    if low_base.endswith(".data") or any(part.lower() == ".data" for part in parts):
+        return "'.data' files are not mod payloads"
+    if len(rel.encode("utf-8")) > VFS_MAX_LOCAL_PATH_BYTES:
+        return f"path exceeds {VFS_MAX_LOCAL_PATH_BYTES} bytes"
+    if parts[0] == "scripts" and len(parts) >= 2:
+        return None
+    if parts[0] == "plugins" and len(parts) == 2:
+        return None
+    if len(parts) >= 3 and parts[0] == "plugins" and parts[1] == "locales":
+        return None
+    if len(parts) >= 3 and parts[0] == "mods" and parts[1] == "stream":
+        return None
+    return "path must stay under scripts/, plugins/, mods/stream/, or plugins/locales/"
+
+
+def _canonical_archive_rel(raw: str, *, label: str) -> str:
+    """Return a canonical forward-slash path or raise CliError. Rejects zip-slip."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise CliError(f"Unsafe {label} path.")
+    slashed = raw.replace("\\", "/")
+    norm = normalize_archive_relpath(raw)
+    if norm is None:
+        raise CliError(
+            f"Unsafe {label} path (path traversal, an absolute path, or a name "
+            f"Windows cannot store): '{raw}'"
+        )
+    if norm != slashed:
+        raise CliError(f"Unsafe {label} path (non-canonical entry): '{raw}'")
+    return norm
+
+
+def _canonical_vmod_rel(raw: str, *, label: str) -> str:
+    rel = _canonical_archive_rel(raw, label=label)
+    reason = _vmod_payload_block_reason(rel)
+    if reason:
+        raise CliError(f"Refusing payload '{rel}': {reason}.")
+    return rel
+
+
+def _reject_nested_payloads(paths: Iterable[str]) -> None:
+    ordered = sorted(paths)
+    for index, rel in enumerate(ordered):
+        prefix = rel + "/"
+        for other in ordered[index + 1:]:
+            if not other.startswith(prefix):
+                break
+            raise CliError(f"Payload path '{rel}' conflicts with '{other}'.")
+
+
+def _parse_vmod_id(value: Any) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) > MAX_VMOD_ID_LEN
+        or _VMOD_ID_RE.fullmatch(value) is None
+    ):
+        raise CliError(
+            "vmod.json 'id' must be 1..64 characters of lowercase letters, digits, "
+            "and single hyphens."
+        )
+    return value
+
+
+def _parse_vmod_text(value: Any, field: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.strip() != value
+        or len(value) > MAX_VMOD_TEXT_LEN
+    ):
+        raise CliError(
+            f"vmod.json '{field}' must be 1..{MAX_VMOD_TEXT_LEN} characters "
+            "without surrounding whitespace."
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise CliError(f"vmod.json '{field}' contains a control character.")
+    return value
+
+
+def _parse_vmod_version(value: Any, field: str) -> str:
+    if not isinstance(value, str) or _VMOD_VERSION_RE.fullmatch(value) is None:
+        raise CliError(f"vmod.json '{field}' must be a dotted numeric version such as 1.2.3.")
+    return value
+
+
+def _parse_vmod_depends(value: Any, mod_id: str) -> List[str]:
+    if not isinstance(value, list):
+        raise CliError("vmod.json 'depends' must be an array of mod ids.")
+    if len(value) > MAX_VMOD_DEPENDS:
+        raise CliError(f"vmod.json 'depends' lists more than {MAX_VMOD_DEPENDS} mods.")
+    parsed: List[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or len(item) > MAX_VMOD_ID_LEN
+            or _VMOD_ID_RE.fullmatch(item) is None
+        ):
+            raise CliError("vmod.json 'depends' entries must be mod ids.")
+        if item == mod_id:
+            raise CliError(f"vmod.json mod '{mod_id}' cannot depend on itself.")
+        if item in seen:
+            raise CliError(f"vmod.json 'depends' lists '{item}' more than once.")
+        seen.add(item)
+        parsed.append(item)
+    return parsed
+
+
+def _parse_vmod_files(value: Any, *, label: str) -> Dict[str, str]:
+    if not isinstance(value, dict):
+        raise CliError(f"{label} 'files' must be an object of path to SHA-256.")
+    if not value:
+        raise CliError(f"{label} 'files' must list at least one payload.")
+    parsed: Dict[str, str] = {}
+    seen: Dict[str, str] = {}
+    for raw_path, raw_hash in value.items():
+        rel = _canonical_vmod_rel(str(raw_path) if isinstance(raw_path, str) else "", label=label)
+        key = rel.lower()
+        if key in seen:
+            raise CliError(f"Case-colliding payload paths '{rel}' and '{seen[key]}'.")
+        if not isinstance(raw_hash, str) or re.fullmatch(r"[a-fA-F0-9]{64}", raw_hash) is None:
+            raise CliError(f"Invalid SHA-256 for '{rel}' in {label}.")
+        seen[key] = rel
+        parsed[rel] = raw_hash.lower()
+    _reject_nested_payloads(parsed)
+    return parsed
+
+
+def _parse_vmod_document(data: Dict[str, Any], *, label: str, require_files: bool) -> Dict[str, Any]:
+    unknown = sorted(set(data) - _VMOD_SOURCE_KEYS)
+    if unknown:
+        raise CliError(f"{label} has unknown key(s): {', '.join(unknown)}.")
+    if data.get("schema") != VMOD_SCHEMA:
+        raise CliError(f"{label} schema must be '{VMOD_SCHEMA}' (got {data.get('schema')!r}).")
+    mod_id = _parse_vmod_id(data.get("id"))
+    files: Optional[Dict[str, str]] = None
+    if require_files or "files" in data:
+        if "files" not in data:
+            raise CliError(f"{label} is missing 'files'.")
+        files = _parse_vmod_files(data.get("files"), label=label)
+    return {
+        "id": mod_id,
+        "name": _parse_vmod_text(data.get("name"), "name"),
+        "version": _parse_vmod_version(data.get("version"), "version"),
+        "author": _parse_vmod_text(data.get("author"), "author"),
+        "min_vise_version": _parse_vmod_version(data.get("min_vise_version"), "min_vise_version"),
+        "depends": _parse_vmod_depends(data.get("depends", []), mod_id),
+        "files": files,
+    }
+
+
+def _version_tuple(text: str) -> Optional[Tuple[int, ...]]:
+    if _VMOD_VERSION_RE.fullmatch(text) is None:
+        return None
+    return tuple(int(part) for part in text.split("."))
+
+
+def _version_older(have: Tuple[int, ...], need: Tuple[int, ...]) -> bool:
+    width = max(len(have), len(need))
+    have_padded = have + (0,) * (width - len(have))
+    need_padded = need + (0,) * (width - len(need))
+    return have_padded < need_padded
+
+
+def _payload_hashes(payloads: Dict[str, bytes]) -> Dict[str, str]:
+    return {rel: sha256_bytes(payloads[rel]) for rel in sorted(payloads)}
+
+
+def _require_hash_agreement(declared: Dict[str, str], actual: Dict[str, str], label: str) -> None:
+    if set(declared) != set(actual):
+        extra = sorted(set(declared) - set(actual))
+        missing = sorted(set(actual) - set(declared))
+        detail: List[str] = []
+        if missing:
+            detail.append("missing " + ", ".join(missing))
+        if extra:
+            detail.append("unexpected " + ", ".join(extra))
+        raise CliError(f"{label} file list does not match the payload ({'; '.join(detail)}).")
+    for rel in sorted(declared):
+        if declared[rel] != actual[rel]:
+            raise CliError(f"SHA-256 mismatch for '{rel}' in {label}.")
+
+
+def _iter_mod_source_files(root: Path) -> List[Tuple[str, Path]]:
+    """Regular files under root. Refuses symlinks and does not follow them."""
+    found: List[Tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        _reject_reparse(current)
+        kept: List[str] = []
+        for dirname in dirnames:
+            child = current / dirname
+            if _is_reparse_point(child):
+                raise CliError(f"Refusing to follow symlink inside mod source: '{child}'.")
+            kept.append(dirname)
+        dirnames[:] = kept
+        for filename in filenames:
+            path = current / filename
+            if _is_reparse_point(path):
+                raise CliError(f"Refusing to read symlink from mod source: '{path}'.")
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            found.append((rel, path))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def _read_vmod_source(src: Path) -> Tuple[Dict[str, Any], Dict[str, bytes]]:
+    if _is_reparse_point(src) or not src.is_dir():
+        raise CliError(f"Mod source is not a directory: '{src}'.")
+    root = src.resolve()
+    metadata_path: Optional[Path] = None
+    payloads: Dict[str, bytes] = {}
+    seen_lower: Dict[str, str] = {}
+    total = 0
+    for rel, path in _iter_mod_source_files(root):
+        if rel == _VMOD_METADATA_NAME:
+            metadata_path = path
+            continue
+        canonical = _canonical_vmod_rel(rel, label="mod source")
+        key = canonical.lower()
+        if key in seen_lower:
+            raise CliError(
+                f"Case-colliding payload paths '{canonical}' and '{seen_lower[key]}'."
+            )
+        size = path.stat().st_size
+        if size > MAX_BUNDLE_ENTRY_BYTES:
+            raise CliError(
+                f"Payload '{canonical}' exceeds maximum allowed size ({MAX_BUNDLE_ENTRY_BYTES} bytes)."
+            )
+        if total + size > MAX_BUNDLE_TOTAL_BYTES:
+            raise CliError(
+                f"Mod payload exceeds maximum allowed size ({MAX_BUNDLE_TOTAL_BYTES} bytes)."
+            )
+        # vmod.json occupies one archive slot, so the payload count stops one short of the cap.
+        if len(payloads) >= MAX_BUNDLE_FILES - 1:
+            raise CliError(f"Mod exceeds maximum allowed file count ({MAX_BUNDLE_FILES}).")
+        with path.open("rb") as handle:
+            data = _read_bounded_stream(
+                handle,
+                MAX_BUNDLE_ENTRY_BYTES,
+                MAX_BUNDLE_TOTAL_BYTES - total,
+                canonical,
+            )
+        if len(data) != size:
+            raise CliError(f"Payload '{canonical}' changed while it was being read.")
+        total += len(data)
+        seen_lower[key] = canonical
+        payloads[canonical] = data
+    if metadata_path is None:
+        raise CliError(f"Mod source is missing {_VMOD_METADATA_NAME}.")
+    if not payloads:
+        raise CliError("Mod has no payload files.")
+    _reject_nested_payloads(payloads)
+    meta_size = metadata_path.stat().st_size
+    if meta_size > MAX_VMOD_JSON_BYTES:
+        raise CliError(
+            f"{_VMOD_METADATA_NAME} exceeds maximum allowed size ({MAX_VMOD_JSON_BYTES} bytes)."
+        )
+    with metadata_path.open("rb") as handle:
+        raw = _read_bounded_stream(
+            handle, MAX_VMOD_JSON_BYTES, MAX_VMOD_JSON_BYTES, _VMOD_METADATA_NAME
+        )
+    document = _parse_vmod_document(
+        _load_json_object(raw, _VMOD_METADATA_NAME, max_bytes=MAX_VMOD_JSON_BYTES),
+        label=_VMOD_METADATA_NAME,
+        require_files=False,
+    )
+    actual = _payload_hashes(payloads)
+    declared = document.get("files")
+    if isinstance(declared, dict):
+        _require_hash_agreement(declared, actual, _VMOD_METADATA_NAME)
+    document["files"] = actual
+    return document, payloads
+
+
+def _vmod_zipinfo(name: str) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(filename=name, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 0
+    info.create_version = 20
+    info.extract_version = 20
+    info.external_attr = 0o100644 << 16
+    info.extra = b""
+    info.flag_bits = 0
+    return info
+
+
+def _write_deterministic_zip(path: Path, entries: Dict[str, bytes]) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for name in sorted(entries):
+            archive.writestr(_vmod_zipinfo(name), entries[name], compresslevel=9)
+
+
+def _packaged_entries(document: Dict[str, Any], payloads: Dict[str, bytes]) -> Dict[str, bytes]:
+    files = document["files"]
+    if not isinstance(files, dict):
+        raise CliError("Internal error: packaged manifest is missing files.")
+    packaged = {
+        "schema": VMOD_SCHEMA,
+        "id": document["id"],
+        "name": document["name"],
+        "version": document["version"],
+        "author": document["author"],
+        "min_vise_version": document["min_vise_version"],
+        "depends": list(document["depends"]),
+        "files": {rel: files[rel] for rel in sorted(files)},
+    }
+    entries = {_VMOD_METADATA_NAME: _canonical_json(packaged)}
+    entries.update(payloads)
+    return entries
+
+
+def _read_vmod_archive(package: Path) -> Tuple[Dict[str, Any], Dict[str, bytes]]:
+    if _is_reparse_point(package) or not package.is_file():
+        raise CliError(f".vmod path is not a file: '{package}'.")
+    if not zipfile.is_zipfile(package):
+        raise CliError(f"Not a .vmod zip archive: '{package}'.")
+    payloads: Dict[str, bytes] = {}
+    seen_lower: Dict[str, str] = {}
+    metadata: Optional[bytes] = None
+    total = 0
+    try:
+        with zipfile.ZipFile(package, "r") as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_BUNDLE_FILES:
+                raise CliError(
+                    f".vmod exceeds maximum allowed file count ({MAX_BUNDLE_FILES})."
+                )
+            for info in infos:
+                if "\x00" in info.orig_filename or "\x00" in info.filename:
+                    raise CliError(
+                        f"Unsafe entry in .vmod archive (NUL in name): {info.orig_filename!r}"
+                    )
+                unix_mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(unix_mode):
+                    raise CliError(f"Unsafe symlink entry in .vmod archive: '{info.filename}'")
+                if (
+                    stat.S_ISFIFO(unix_mode)
+                    or stat.S_ISCHR(unix_mode)
+                    or stat.S_ISBLK(unix_mode)
+                    or stat.S_ISSOCK(unix_mode)
+                ):
+                    raise CliError(f"Unsafe special file entry in .vmod archive: '{info.filename}'")
+                if info.flag_bits & 0x1:
+                    raise CliError(f"Encrypted .vmod entry is not supported: '{info.filename}'")
+                slashed = info.filename.replace("\\", "/")
+                is_dir = info.is_dir() or slashed.endswith("/")
+                raw_name = slashed[:-1] if is_dir and slashed.endswith("/") else slashed
+                if is_dir:
+                    if normalize_archive_relpath(raw_name) is None:
+                        raise CliError(
+                            f"Unsafe entry in .vmod archive (path traversal, an absolute path, "
+                            f"or a name Windows cannot store): '{info.filename}'"
+                        )
+                    continue
+                rel = _canonical_archive_rel(info.filename, label=".vmod archive")
+                key = rel.lower()
+                if key in seen_lower:
+                    raise CliError(
+                        f"Duplicate or case-colliding entry in .vmod archive: "
+                        f"'{rel}' conflicts with '{seen_lower[key]}'."
+                    )
+                if info.file_size > MAX_BUNDLE_ENTRY_BYTES:
+                    raise CliError(
+                        f".vmod entry '{info.filename}' exceeds maximum allowed size "
+                        f"({MAX_BUNDLE_ENTRY_BYTES} bytes)."
+                    )
+                with archive.open(info, "r") as handle:
+                    payload = _read_bounded_stream(
+                        handle,
+                        MAX_BUNDLE_ENTRY_BYTES,
+                        MAX_BUNDLE_TOTAL_BYTES - total,
+                        info.filename,
+                    )
+                total += len(payload)
+                seen_lower[key] = rel
+                if rel == _VMOD_METADATA_NAME:
+                    metadata = payload
+                    continue
+                _canonical_vmod_rel(rel, label=".vmod archive")
+                payloads[rel] = payload
+    except CliError:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError) as exc:
+        raise CliError(f"Failed to read .vmod archive '{package}': {exc}") from exc
+    if metadata is None:
+        raise CliError(f".vmod archive is missing {_VMOD_METADATA_NAME}.")
+    if not payloads:
+        raise CliError(".vmod archive has no payload files.")
+    _reject_nested_payloads(payloads)
+    document = _parse_vmod_document(
+        _load_json_object(metadata, _VMOD_METADATA_NAME, max_bytes=MAX_VMOD_JSON_BYTES),
+        label=_VMOD_METADATA_NAME,
+        require_files=True,
+    )
+    files = document.get("files")
+    if not isinstance(files, dict):
+        raise CliError(f"{_VMOD_METADATA_NAME} is missing 'files'.")
+    _require_hash_agreement(files, _payload_hashes(payloads), _VMOD_METADATA_NAME)
+    return document, payloads
+
+
+def _path_for_rel(target: Path, rel: str) -> Path:
+    dest = target
+    for part in rel.split("/"):
+        dest = dest / part
+    return dest
+
+
+def _locate_vmod_file(target: Path, rel: str) -> Optional[Path]:
+    """Existing file for a payload path, or None when the path is absent.
+
+    Case-insensitive, so a Windows runner cannot hide a second mod behind Foo/foo.
+    Symlinks, junctions, and a parent that is a file are refused before any write.
+    """
+    current = target
+    parts = rel.split("/")
+    for part in parts:
+        _reject_reparse(current)
+        if not current.exists():
+            return None
+        if not current.is_dir():
+            try:
+                shown = current.relative_to(target).as_posix()
+            except ValueError:
+                shown = str(current)
+            raise CliError(f"File conflict: '{rel}' is blocked by '{shown}'.")
+        match: Optional[Path] = None
+        try:
+            entries = list(current.iterdir())
+        except OSError as exc:
+            raise CliError(f"Cannot read '{current}': {exc.strerror or exc}.") from exc
+        for entry in entries:
+            if entry.name.lower() != part.lower():
+                continue
+            if match is not None:
+                raise CliError(
+                    f"File conflict: '{rel}' matches both '{match.name}' and '{entry.name}'."
+                )
+            match = entry
+        if match is None:
+            return None
+        _reject_reparse(match)
+        current = match
+    _reject_reparse(current)
+    if current.is_dir():
+        raise CliError(f"File conflict: '{rel}' exists as a directory.")
+    if not current.is_file():
+        raise CliError(f"File conflict: '{rel}' is not a regular file.")
+    ensure_safe_write_target(target, current)
+    return current
+
+
+def _empty_dirs_after(target: Path, removed: Sequence[Path]) -> None:
+    parents = set()
+    for dest in removed:
+        for parent in dest.parents:
+            if parent == target:
+                break
+            parents.add(parent)
+    for folder in sorted(parents, key=lambda path: len(path.parts), reverse=True):
+        try:
+            if _is_reparse_point(folder) or not folder.is_dir():
+                continue
+            folder.rmdir()
+        except OSError:
+            pass
+
+
+def _read_installed_mods(target: Path) -> List[Dict[str, Any]]:
+    path = ensure_safe_write_target(target, target / VMOD_MANIFEST_FILE_NAME)
+    if not path.exists():
+        return []
+    if _is_reparse_point(path) or not path.is_file():
+        raise CliError(f"Installed mod manifest is not a regular file: '{path}'.")
+    data = _load_json_object(
+        path.read_bytes(),
+        VMOD_MANIFEST_FILE_NAME,
+        max_bytes=MAX_VMOD_MANIFEST_BYTES,
+    )
+    unknown = sorted(set(data) - {"schema", "mods"})
+    if unknown:
+        raise CliError(
+            f"{VMOD_MANIFEST_FILE_NAME} has unknown key(s): {', '.join(unknown)}."
+        )
+    if data.get("schema") != VMOD_MANIFEST_SCHEMA:
+        raise CliError(
+            f"{VMOD_MANIFEST_FILE_NAME} schema must be '{VMOD_MANIFEST_SCHEMA}'."
+        )
+    rows = data.get("mods")
+    if not isinstance(rows, list):
+        raise CliError(f"{VMOD_MANIFEST_FILE_NAME} 'mods' must be an array.")
+    mods: List[Dict[str, Any]] = []
+    seen_ids: Dict[str, str] = {}
+    owned: Dict[str, str] = {}
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            raise CliError(f"Installed mod entry {index} must be an object.")
+        extra = sorted(set(row) - _VMOD_RECORD_KEYS)
+        if extra:
+            raise CliError(
+                f"Installed mod entry {index} has unknown key(s): {', '.join(extra)}."
+            )
+        for required in _VMOD_RECORD_KEYS:
+            if required not in row:
+                raise CliError(f"Installed mod entry {index} is missing '{required}'.")
+        record = _parse_vmod_document(
+            {"schema": VMOD_SCHEMA, **row},
+            label=f"installed mod entry {index}",
+            require_files=True,
+        )
+        mod_id = str(record["id"])
+        if mod_id in seen_ids:
+            raise CliError(f"Installed mod id '{mod_id}' is listed more than once.")
+        seen_ids[mod_id] = mod_id
+        files = record["files"]
+        if not isinstance(files, dict):
+            raise CliError(f"Installed mod '{mod_id}' is missing files.")
+        for rel in files:
+            key = rel.lower()
+            if key in owned:
+                raise CliError(
+                    f"Installed mod manifest lists '{rel}' for both "
+                    f"'{owned[key]}' and '{mod_id}'."
+                )
+            owned[key] = mod_id
+        mods.append(record)
+    return mods
+
+
+def _manifest_bytes(mods: Sequence[Dict[str, Any]]) -> bytes:
+    rows: List[Dict[str, Any]] = []
+    for record in sorted(mods, key=lambda item: str(item["id"])):
+        files = record["files"]
+        if not isinstance(files, dict):
+            raise CliError("Internal error: mod record is missing files.")
+        rows.append({
+            "id": record["id"],
+            "name": record["name"],
+            "version": record["version"],
+            "author": record["author"],
+            "min_vise_version": record["min_vise_version"],
+            "depends": list(record["depends"]),
+            "files": {rel: files[rel] for rel in sorted(files)},
+        })
+    return _canonical_json({"schema": VMOD_MANIFEST_SCHEMA, "mods": rows})
+
+
+def _ownership(mods: Sequence[Dict[str, Any]]) -> Dict[str, Tuple[str, str, str]]:
+    """Case-folded path -> (mod id, stored path, sha256)."""
+    owned: Dict[str, Tuple[str, str, str]] = {}
+    for record in mods:
+        files = record["files"]
+        if not isinstance(files, dict):
+            continue
+        for rel, digest in files.items():
+            owned[str(rel).lower()] = (str(record["id"]), str(rel), str(digest))
+    return owned
+
+
+def _enforce_min_vise_version(target: Path, document: Dict[str, Any]) -> None:
+    info = _validate_bundle_manifest_json(target / "vise-bundle.json")
+    have_text = info.get("version")
+    if not info.get("valid") or not isinstance(have_text, str):
+        return
+    have = _version_tuple(have_text)
+    need = _version_tuple(str(document["min_vise_version"]))
+    if have is None or need is None or not _version_older(have, need):
+        return
+    raise CliError(
+        f"Mod '{document['id']}' requires VISE {document['min_vise_version']} or newer; "
+        f"this runner reports {have_text}."
+    )
+
+
+def _ensure_unlocked(paths: Sequence[Path]) -> None:
+    """A running game keeps DLLs open. Fail before changing anything."""
+    if os.name != "nt":
+        return
+    for dest in paths:
+        if not dest.is_file():
+            continue
+        try:
+            with open(dest, "r+b"):
+                pass
+        except OSError as exc:
+            raise CliError(
+                f"Cannot update '{dest}': {exc.strerror}. Close the game and retry; nothing was changed."
+            ) from exc
+
+
+def _mod_public_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    files = record["files"]
+    if not isinstance(files, dict):
+        files = {}
+    return {
+        "id": record["id"],
+        "name": record["name"],
+        "version": record["version"],
+        "author": record["author"],
+        "min_vise_version": record["min_vise_version"],
+        "depends": list(record["depends"]),
+        "files": {rel: files[rel] for rel in sorted(files)},
+    }
+
+
+def _mod_target_dir(raw: str) -> Path:
+    target, _, _, _ = resolve_runner_dir(raw)
+    return target
+
+
+def _print_mod_result(payload: Dict[str, Any], lines: Sequence[str], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        for line in lines:
+            print(line)
+
+
+def cmd_mod_pack(args: argparse.Namespace) -> int:
+    src = Path(args.directory)
+    if not src.exists():
+        raise CliError(f"Mod source does not exist: '{src}'.")
+    out_path = Path(args.out)
+    if out_path.suffix.lower() != ".vmod":
+        raise CliError(f"--out must be a .vmod file (got '{out_path.name}').")
+    if _is_reparse_point(out_path):
+        raise CliError(f"Refusing to replace symlinked output '{out_path}'.")
+    if out_path.exists() and not out_path.is_file():
+        raise CliError(f"Output path is not a file: '{out_path}'.")
+    parent = out_path.parent
+    if _is_reparse_point(parent) or not parent.is_dir():
+        raise CliError(f"Output directory does not exist: '{parent}'.")
+    src_resolved = src.resolve()
+    out_resolved = out_path.resolve()
+    if out_resolved == src_resolved or src_resolved in out_resolved.parents:
+        raise CliError("--out must be outside the mod source directory.")
+    document, payloads = _read_vmod_source(src_resolved)
+    entries = _packaged_entries(document, payloads)
+    handle = tempfile.NamedTemporaryFile(
+        dir=parent, prefix=".vmod-new-", suffix=".tmp", delete=False
+    )
+    tmp = Path(handle.name)
+    handle.close()
+    try:
+        _write_deterministic_zip(tmp, entries)
+        os.replace(tmp, out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    files = document["files"]
+    file_map = files if isinstance(files, dict) else {}
+    payload = {
+        "schema": VMOD_PACK_SCHEMA,
+        "id": document["id"],
+        "name": document["name"],
+        "version": document["version"],
+        "out": str(out_path),
+        "files": [{"path": rel, "sha256": file_map[rel]} for rel in sorted(file_map)],
+    }
+    _print_mod_result(
+        payload,
+        [f"Packed {document['id']} {document['version']} ({len(file_map)} files) -> {out_path}"],
+        bool(args.json),
+    )
+    return 0
+
+
+def cmd_mod_install(args: argparse.Namespace) -> int:
+    package = Path(args.package)
+    target = _mod_target_dir(args.target)
+    document, payloads = _read_vmod_archive(package)
+    _enforce_min_vise_version(target, document)
+    installed = _read_installed_mods(target)
+    mod_id = str(document["id"])
+    present = {str(record["id"]) for record in installed if str(record["id"]) != mod_id}
+    for dep in document["depends"]:
+        if dep not in present:
+            raise CliError(f"Mod '{mod_id}' depends on '{dep}', which is not installed.")
+    owned = _ownership(installed)
+    writes: List[Tuple[Path, Optional[bytes], bool]] = []
+    replaced: List[str] = []
+    for rel in sorted(payloads):
+        key = rel.lower()
+        existing = _locate_vmod_file(target, rel)
+        owner = owned.get(key)
+        if owner is not None and owner[0] != mod_id:
+            raise CliError(f"File conflict: '{rel}' is owned by installed mod '{owner[0]}'.")
+        if existing is None:
+            dest = ensure_safe_write_target(target, _path_for_rel(target, rel))
+        else:
+            disk_hash = sha256_file(existing)
+            if owner is None:
+                raise CliError(
+                    f"File conflict: '{rel}' already exists and is not owned by an installed mod."
+                )
+            if disk_hash != owner[2]:
+                raise CliError(
+                    f"File conflict: '{rel}' was edited after mod '{mod_id}' installed it. "
+                    "Remove the mod or restore the file before upgrading."
+                )
+            dest = existing
+        if not dest.is_file() or sha256_file(dest) != sha256_bytes(payloads[rel]):
+            writes.append((dest, payloads[rel], False))
+        replaced.append(rel)
+    previous = next((record for record in installed if str(record["id"]) == mod_id), None)
+    removed: List[str] = []
+    if previous is not None:
+        previous_files = previous["files"]
+        if isinstance(previous_files, dict):
+            new_keys = {rel.lower() for rel in payloads}
+            for rel in sorted(str(path) for path in previous_files):
+                if rel.lower() in new_keys:
+                    continue
+                existing = _locate_vmod_file(target, rel)
+                if existing is None:
+                    removed.append(rel)
+                    continue
+                if sha256_file(existing) != previous_files[rel]:
+                    raise CliError(
+                        f"File conflict: '{rel}' was edited after mod '{mod_id}' installed it. "
+                        "Remove the mod or restore the file before upgrading."
+                    )
+                writes.append((existing, None, False))
+                removed.append(rel)
+    remaining = [record for record in installed if str(record["id"]) != mod_id]
+    remaining.append(document)
+    manifest_path = ensure_safe_write_target(target, target / VMOD_MANIFEST_FILE_NAME)
+    manifest_body = _manifest_bytes(remaining)
+    if not manifest_path.is_file() or manifest_path.read_bytes() != manifest_body:
+        writes.append((manifest_path, manifest_body, False))
+    _ensure_unlocked([dest for dest, _, _ in writes])
+    _apply_install(target, writes)
+    payload = {
+        "schema": VMOD_INSTALL_SCHEMA,
+        "id": mod_id,
+        "name": document["name"],
+        "version": document["version"],
+        "target": str(target),
+        "files": replaced,
+        "removed": removed,
+    }
+    _print_mod_result(
+        payload,
+        [
+            f"Installed {mod_id} {document['version']} into {target} ({len(replaced)} files)."
+        ],
+        bool(args.json),
+    )
+    return 0
+
+
+def cmd_mod_list(args: argparse.Namespace) -> int:
+    target = _mod_target_dir(args.target)
+    mods = [_mod_public_record(record) for record in _read_installed_mods(target)]
+    mods.sort(key=lambda item: str(item["id"]))
+    payload = {"schema": VMOD_LIST_SCHEMA, "target": str(target), "mods": mods}
+    if mods:
+        lines = [
+            f"{record['id']} {record['version']}  {record['name']}  by {record['author']}  "
+            f"({len(record['files'])} files)"
+            for record in mods
+        ]
+    else:
+        lines = [f"No .vmod packages installed in {target}."]
+    _print_mod_result(payload, lines, bool(args.json))
+    return 0
+
+
+def cmd_mod_verify(args: argparse.Namespace) -> int:
+    target = _mod_target_dir(args.target)
+    reports: List[Dict[str, Any]] = []
+    lines: List[str] = []
+    ok = True
+    for record in sorted(_read_installed_mods(target), key=lambda item: str(item["id"])):
+        files = record["files"]
+        if not isinstance(files, dict):
+            raise CliError(f"Installed mod '{record['id']}' is missing files.")
+        file_reports: List[Dict[str, Any]] = []
+        mod_ok = True
+        failures: List[str] = []
+        for rel in sorted(files):
+            existing = _locate_vmod_file(target, rel)
+            expected = str(files[rel])
+            if existing is None:
+                mod_ok = False
+                failures.append(f"missing {rel}")
+                file_reports.append({"path": rel, "status": "missing"})
+                continue
+            actual = sha256_file(existing)
+            if actual != expected:
+                mod_ok = False
+                failures.append(f"mismatch {rel}")
+                file_reports.append({
+                    "path": rel,
+                    "status": "mismatch",
+                    "expected": expected,
+                    "actual": actual,
+                })
+                continue
+            file_reports.append({"path": rel, "status": "match"})
+        if not mod_ok:
+            ok = False
+        reports.append({
+            "id": record["id"],
+            "version": record["version"],
+            "ok": mod_ok,
+            "files": file_reports,
+        })
+        if mod_ok:
+            lines.append(f"{record['id']} {record['version']}  OK")
+        else:
+            lines.append(f"{record['id']} {record['version']}  FAIL")
+            lines.extend(f"  {item}" for item in failures)
+    if not reports:
+        lines = [f"No .vmod packages installed in {target}."]
+    payload = {
+        "schema": VMOD_VERIFY_SCHEMA,
+        "target": str(target),
+        "ok": ok,
+        "mods": reports,
+    }
+    _print_mod_result(payload, lines, bool(args.json))
+    return 0 if ok else 1
+
+
+def cmd_mod_remove(args: argparse.Namespace) -> int:
+    target = _mod_target_dir(args.target)
+    mod_id = str(args.mod_id)
+    installed = _read_installed_mods(target)
+    record = next((item for item in installed if str(item["id"]) == mod_id), None)
+    if record is None:
+        raise CliError(f"Mod '{mod_id}' is not installed in '{target}'.")
+    for other in installed:
+        if str(other["id"]) != mod_id and mod_id in other["depends"]:
+            raise CliError(
+                f"Cannot remove '{mod_id}': installed mod '{other['id']}' depends on it."
+            )
+    files = record["files"]
+    if not isinstance(files, dict):
+        raise CliError(f"Installed mod '{mod_id}' is missing files.")
+    writes: List[Tuple[Path, Optional[bytes], bool]] = []
+    removed: List[str] = []
+    preserved: List[Dict[str, str]] = []
+    missing: List[str] = []
+    deleted_paths: List[Path] = []
+    for rel in sorted(str(path) for path in files):
+        existing = _locate_vmod_file(target, rel)
+        if existing is None:
+            missing.append(rel)
+            continue
+        if sha256_file(existing) != files[rel]:
+            preserved.append({"path": rel, "reason": "changed since install"})
+            continue
+        writes.append((existing, None, False))
+        deleted_paths.append(existing)
+        removed.append(rel)
+    remaining = [item for item in installed if str(item["id"]) != mod_id]
+    manifest_path = ensure_safe_write_target(target, target / VMOD_MANIFEST_FILE_NAME)
+    if remaining:
+        writes.append((manifest_path, _manifest_bytes(remaining), False))
+    else:
+        writes.append((manifest_path, None, False))
+    _ensure_unlocked([dest for dest, payload, _ in writes if payload is None or dest == manifest_path])
+    _apply_install(target, writes)
+    _empty_dirs_after(target, deleted_paths)
+    payload = {
+        "schema": VMOD_REMOVE_SCHEMA,
+        "id": mod_id,
+        "target": str(target),
+        "removed": removed,
+        "preserved": preserved,
+        "missing": missing,
+    }
+    lines = [f"Removed {mod_id}."]
+    lines.extend(f"  removed {rel}" for rel in removed)
+    lines.extend(f"  preserved {item['path']} ({item['reason']})" for item in preserved)
+    lines.extend(f"  missing {rel}" for rel in missing)
+    _print_mod_result(payload, lines, bool(args.json))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
 
@@ -8430,6 +9426,56 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_diff.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_diff.set_defaults(func=cmd_diff)
+
+    # mod (unified .vmod packages). Distinct from `mods`, which only inventories mods/.
+    p_mod = sub.add_parser(
+        "mod",
+        help="Pack, install, list, verify, and remove .vmod packages.",
+    )
+    mod_sub = p_mod.add_subparsers(dest="mod_command", required=True)
+
+    p_mod_pack = mod_sub.add_parser(
+        "pack",
+        help="Validate a mod directory and write a deterministic .vmod archive.",
+    )
+    p_mod_pack.add_argument("directory", help="Mod source directory containing vmod.json.")
+    p_mod_pack.add_argument("--out", required=True, help="Output .vmod path.")
+    p_mod_pack.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_mod_pack.set_defaults(func=cmd_mod_pack)
+
+    p_mod_install = mod_sub.add_parser(
+        "install",
+        help="Install a .vmod into a runner directory.",
+    )
+    p_mod_install.add_argument("package", help="Path to a .vmod package.")
+    p_mod_install.add_argument("--target", required=True, help="Runner directory.")
+    p_mod_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_mod_install.set_defaults(func=cmd_mod_install)
+
+    p_mod_list = mod_sub.add_parser(
+        "list",
+        help="List .vmod packages installed in a runner directory.",
+    )
+    p_mod_list.add_argument("--target", required=True, help="Runner directory.")
+    p_mod_list.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_mod_list.set_defaults(func=cmd_mod_list)
+
+    p_mod_verify = mod_sub.add_parser(
+        "verify",
+        help="Verify installed .vmod files against their SHA-256 manifest.",
+    )
+    p_mod_verify.add_argument("--target", required=True, help="Runner directory.")
+    p_mod_verify.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_mod_verify.set_defaults(func=cmd_mod_verify)
+
+    p_mod_remove = mod_sub.add_parser(
+        "remove",
+        help="Remove a .vmod, keeping files that were edited after install.",
+    )
+    p_mod_remove.add_argument("mod_id", help="Installed mod id.")
+    p_mod_remove.add_argument("--target", required=True, help="Runner directory.")
+    p_mod_remove.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_mod_remove.set_defaults(func=cmd_mod_remove)
 
     return parser
 

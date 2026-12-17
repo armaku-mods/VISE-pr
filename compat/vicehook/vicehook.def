@@ -77,3 +77,5 @@ EXPORTS
     getFlowState @75
     setFlowRunning @76
     getFlowActiveNodes @77
+    createTextureFromPixels @78
+    setTexturePixels @79

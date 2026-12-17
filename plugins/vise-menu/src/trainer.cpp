@@ -351,10 +351,12 @@ constexpr std::array<TimecyclePreset, 7> kTimecyclePresets = {{
 constexpr uint32_t kDefaultScriptedCameraHash = 0x019286A9u; // joaat32("DEFAULT_SCRIPTED_CAMERA")
 constexpr uint32_t kDefaultAnimatedCameraHash = 0x397ED48Cu; // joaat32("DEFAULT_ANIMATED_CAMERA"), binary-verified .text:0x04A1DEAF
 
-constexpr std::array<int, 4> kToggleKeyVks = {
+constexpr std::array<int, 6> kToggleKeyVks = {
     VK_INSERT,
     VK_F4,
     VK_F5,
+    VK_F8,
+    VK_F9,
     VK_HOME,
 };
 
@@ -982,7 +984,9 @@ bool parse_menu_suffix_index(std::string_view menu_id, std::string_view prefix, 
 
 } // namespace
 
-Trainer::Trainer() = default;
+Trainer::Trainer() {
+    probe_menu_toggle_kerosene_asi();
+}
 
 Trainer::~Trainer() {
     freecam_sdl3_pad_.shutdown();
@@ -6950,7 +6954,7 @@ RowBindCheck Trainer::bind_row_key(const std::string& row_id, const std::string&
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         RowBindingConflictContext ctx{};
-        ctx.menu_toggle_vks = menu_toggle_keys(settings_.toggle_vk);
+        ctx.menu_toggle_vks = menu_toggle_keys(settings_.toggle_vk, menu_kerosene_coexists());
         ctx.quick_hotkey_vks = {quick_hotkeys_.noclip_vk, quick_hotkeys_.freecam_vk,
                                 quick_hotkeys_.waypoint_tp_vk, quick_hotkeys_.heal_vk,
                                 quick_hotkeys_.firstperson_vk};
@@ -7091,7 +7095,7 @@ std::vector<bool> Trainer::row_bindings_availability(const std::vector<RowKeyBin
 MenuPage Trainer::build_settings_key_bindings_page() {
     const RowKeyBindingSet set = row_key_bindings();
     const QuickHotkeyBindings hk = quick_hotkeys();
-    const auto toggle_keys = menu_toggle_keys(menu_settings().toggle_vk);
+    const auto toggle_keys = menu_toggle_keys(menu_settings().toggle_vk, menu_kerosene_coexists());
 
     MenuPage p{};
     p.id = "settings_key_bindings";
@@ -16342,7 +16346,7 @@ MenuPage Trainer::build_settings_page() {
         }));
 
     p.rows.push_back(make_choice("Toggle Key", "Primary hotkey to open or hide the menu.",
-        {"Insert", "F4", "F5", "Home"}, toggle_vk_to_index(cfg.toggle_vk),
+        {"Insert", "F4", "F5", "F8", "F9", "Home"}, toggle_vk_to_index(cfg.toggle_vk),
         [this](int idx) {
             auto s = menu_settings();
             const size_t clamped = static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(kToggleKeyVks.size()) - 1));

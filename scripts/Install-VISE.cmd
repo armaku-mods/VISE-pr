@@ -89,7 +89,7 @@ $RUNNER_PATTERNS = @(
     'xcl.exe',
     'whiskey.exe',
     'vice-tay.exe',
-    'vesper.exe',
+    'vesper*.exe',
     'foxhound.exe',
     'ditto.exe',
     'xmem.exe',
@@ -120,6 +120,13 @@ function Test-IsBogdyLauncherExeName {
     param([string]$Name)
     $leaf = [System.IO.Path]::GetFileName($Name)
     return ($leaf -like 'victory-bogdy-launcher*.exe')
+}
+
+function Test-IsLarpDesktopLauncherExeName {
+    param([string]$Name)
+    # larp-more-better's larp-launcher.exe is the desktop launcher. The runtime is bin\larp.exe or bin\larp-znver5.exe.
+    $leaf = [System.IO.Path]::GetFileName($Name)
+    return ($leaf -like 'larp-launcher*.exe')
 }
 
 function Test-IsNotRunnerName {
@@ -528,6 +535,130 @@ function Write-VodkaLauncherWarnings {
     foreach ($name in @('ViceHook.dll', 'ViceMenu.asi')) {
         if ([System.IO.File]::Exists((Join-Path $TargetDir "bin\$name"))) {
             Write-Warn "Standalone bin\$name can conflict with VISE. Move it out of the runner's bin\ folder before launching with VISE."
+        }
+    }
+}
+
+function Test-RegularPayloadFile {
+    param([string]$LiteralPath)
+    if ([string]::IsNullOrWhiteSpace($LiteralPath) -or -not [System.IO.File]::Exists($LiteralPath)) { return $false }
+    if (Test-IsReparsePointPath $LiteralPath) { return $false }
+    $parent = Split-Path -Parent $LiteralPath
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and (Test-IsReparsePointPath $parent)) { return $false }
+    return $true
+}
+
+# Keys before a header belong to [vise]. Last enable_overlay in that section wins (false/0 disables).
+function Test-ViseIniDisablesOverlay {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ([int][char]$Text[0] -eq 0xFEFF) { $Text = $Text.Substring(1) }
+    $section = 'vise'
+    $disabled = $false
+    foreach ($raw in ($Text -split '\r?\n')) {
+        $line = $raw
+        $cut = $line.IndexOfAny(@([char]'#', [char]';'))
+        if ($cut -ge 0) { $line = $line.Substring(0, $cut) }
+        $line = $line.Trim()
+        if (-not $line) { continue }
+        if ($line.StartsWith('[')) {
+            if ($line.EndsWith(']') -and $line.Length -ge 2) {
+                $section = $line.Substring(1, $line.Length - 2).Trim().ToLowerInvariant()
+            }
+            continue
+        }
+        if ($section -ne 'vise') { continue }
+        $eq = $line.IndexOf('=')
+        if ($eq -lt 1) { continue }
+        $key = $line.Substring(0, $eq).Trim().ToLowerInvariant()
+        if ($key -ne 'enable_overlay') { continue }
+        $value = $line.Substring($eq + 1).Trim().ToLowerInvariant()
+        if ($value -eq 'false' -or $value -eq '0') {
+            $disabled = $true
+        } elseif ($value -eq 'true' -or $value -eq '1') {
+            $disabled = $false
+        }
+    }
+    return $disabled
+}
+
+function Test-AsiMentionsViceHook {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    try {
+        $stream = [System.IO.File]::Open($LiteralPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $toRead = [int64]2097152
+            if ($stream.Length -lt $toRead) { $toRead = $stream.Length }
+            if ($toRead -lt 12) { return $false }
+            $count = [int]$toRead
+            $buffer = New-Object byte[] $count
+            $read = 0
+            while ($read -lt $count) {
+                $n = $stream.Read($buffer, $read, $count - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+            if ($read -lt 12) { return $false }
+            $needle = '(?i)(?<![A-Za-z0-9_])vicehook\.dll(?![A-Za-z0-9_])'
+            $ascii = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+            if ($ascii -match $needle) { return $true }
+            $even = $read - ($read % 2)
+            if ($even -ge 24) {
+                $utf16 = [System.Text.Encoding]::Unicode.GetString($buffer, 0, $even)
+                if ($utf16 -match $needle) { return $true }
+            }
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        return $false
+    }
+    return $false
+}
+
+function Get-ViceHookOverlayPluginNames {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $pluginsDir = Join-Path $TargetDir 'plugins'
+    if (-not [System.IO.Directory]::Exists($pluginsDir) -or (Test-IsReparsePointPath $pluginsDir)) { return @() }
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $pluginsDir -Filter '*.asi' -File -ErrorAction SilentlyContinue)) {
+        if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+        if ($file.Name -like 'vise-*') { continue }
+        if (($file.Name -like 'kerosene.asi') -or (Test-AsiMentionsViceHook -LiteralPath $file.FullName)) {
+            [void]$names.Add($file.Name)
+        }
+    }
+    if ($names.Count -eq 0) { return @() }
+    return @($names | Sort-Object)
+}
+
+function Write-PreservedOverlayViceHookWarning {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $iniPath = Join-Path $TargetDir 'vise.ini'
+    if (-not (Test-RegularPayloadFile $iniPath)) { return }
+    try {
+        $text = [System.IO.File]::ReadAllText($iniPath)
+    } catch {
+        return
+    }
+    if (-not (Test-ViseIniDisablesOverlay -Text $text)) { return }
+    $plugins = @(Get-ViceHookOverlayPluginNames -TargetDir $TargetDir)
+    if ($plugins.Count -eq 0) { return }
+    Write-Warn ("enable_overlay=false in the preserved vise.ini hides ViceHook overlay draws for " + ($plugins -join ', ') + '.')
+    Write-Warn 'Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render.'
+}
+
+function Write-StaleViceHookPayloadWarnings {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $root = Join-Path $TargetDir 'ViceHook.dll'
+    if (-not (Test-RegularPayloadFile $root)) { return }
+    foreach ($rel in @('bin\ViceHook.dll', 'mods\ViceHook.dll', 'mods\Kerosene.asi')) {
+        $path = Join-Path $TargetDir $rel
+        if (-not (Test-RegularPayloadFile $path)) { continue }
+        if ($rel -ieq 'mods\Kerosene.asi') {
+            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can bypass plugins\Kerosene.asi. Move the mods\ copy out before launching."
+        } else {
+            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can load instead of the VISE bridge. Move it out before launching."
         }
     }
 }
@@ -1093,7 +1224,7 @@ function Get-LauncherKind {
     param([string]$Dir)
     $name = Split-Path -Leaf $Dir
     if ($name -in $LAUNCHER_FOLDERS) { return $name }
-    if ($name -match '^mini(?:xs|vi)[ -]launcher$') { return 'MiniXSLauncher' }
+    if ($name -match '^mini(?:xs|vi)[ -]?launcher$') { return 'MiniXSLauncher' }
     if ([System.IO.File]::Exists((Join-Path $Dir 'Ignition.exe'))) { return 'Ignition' }
     if ([System.IO.File]::Exists((Join-Path $Dir 'LarpLauncher.exe'))) { return 'LarpLauncher' }
 }
@@ -1405,6 +1536,9 @@ function Resolve-ExplicitTargetPath {
         $leafName = Split-Path -Leaf $cleaned
         if ($Mode -eq 'install' -and (Test-IsBogdyLauncherExeName $leafName)) {
             Write-Info "VIctory-Bogdy Launcher '$leafName' is not the game runtime. Looking up victory-amd.exe."
+            $cleaned = Split-Path -Parent $cleaned
+        } elseif ($Mode -eq 'install' -and (Test-IsLarpDesktopLauncherExeName $leafName)) {
+            Write-Info "'$leafName' is the larp-more-better desktop launcher, not the game runtime. Looking for larp.exe beside it or in bin\."
             $cleaned = Split-Path -Parent $cleaned
         } else {
             if ($Mode -eq 'install' -and (Test-IsNotRunnerName $leafName)) {
@@ -2678,6 +2812,8 @@ function Invoke-InstallCore {
         Write-Host ''
         Write-Host '  Next steps:' -ForegroundColor Cyan
         Write-VodkaLauncherWarnings -TargetDir $TargetDir -RunnerExes $RunnerExes
+        Write-PreservedOverlayViceHookWarning -TargetDir $TargetDir
+        Write-StaleViceHookPayloadWarnings -TargetDir $TargetDir
         if ([System.IO.File]::Exists((Join-Path $TargetDir 'xinput1_4.dll'))) {
             Write-Host '    1. Launch your runner as usual -- VISE loads automatically.' -ForegroundColor Gray
         } else {
@@ -2688,7 +2824,11 @@ function Invoke-InstallCore {
             if ($viseMenuKeyLabel -eq 'F4') { $viseMenuKeyLabel = 'Insert' }
             Write-Host "    2. Press $viseMenuKeyLabel in-game to open VISE Menu, and F4 to open Kerosene (powered by VISE ViceHook.dll bridge)." -ForegroundColor Gray
         } elseif ($installedPlugins -contains 'vise-menu.asi') {
-            Write-Host "    2. Press $viseMenuKeyLabel in-game to open the VISE Trainer Menu." -ForegroundColor Gray
+            $trainerStep = '    2. Press Insert or F4 in-game to open the VISE Trainer Menu. TKL/60% keyboards: Settings -> Toggle Key.'
+            if ($viseMenuKeyLabel -ne 'Insert' -and $viseMenuKeyLabel -ne 'F4') {
+                $trainerStep += " Current toggle key: $viseMenuKeyLabel."
+            }
+            Write-Host $trainerStep -ForegroundColor Gray
         } elseif ($installedPlugins -contains 'Kerosene.asi') {
             Write-Host '    2. Press F4 in-game to open Kerosene (powered by VISE ViceHook.dll bridge).' -ForegroundColor Gray
         }

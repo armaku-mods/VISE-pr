@@ -767,7 +767,22 @@ void test_map_and_static_bounds_overrides() {
                          ("vise_vfs_map_override_" + std::to_string(type_id));
         std::filesystem::create_directories(tmp / "addon", ec);
         const auto file = tmp / "addon" / (type_id == kMapDataFileTypeId ? "tile.zmap" : "tile.zbn");
-        std::ofstream(file, std::ios::binary) << "mock resource";
+        {
+            constexpr uint32_t version = 0x2Fu;
+            constexpr uint32_t sys_size = 0x20u;
+            std::vector<uint8_t> bytes(16u + sys_size, 0u);
+            const uint32_t magic = kRsc8Magic;
+            const uint32_t sys_flags = sys_size | ((version >> 4) & 0xFu);
+            const uint32_t gfx_flags = version & 0xFu;
+            const uint64_t name_hash = 0xF7FE3C8F0050D615ULL;
+            std::memcpy(bytes.data(), &magic, 4u);
+            std::memcpy(bytes.data() + 4u, &version, 4u);
+            std::memcpy(bytes.data() + 8u, &sys_flags, 4u);
+            std::memcpy(bytes.data() + 12u, &gfx_flags, 4u);
+            std::memcpy(bytes.data() + 16u + 0x10u, &name_hash, 8u);
+            std::ofstream(file, std::ios::binary).write(
+                reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
 
         StreamIndex index;
         index.scan(tmp);
@@ -2107,6 +2122,12 @@ void test_libcxx_atomic_and_edge_hardening() {
                                          tmp / "common" / "data" / "alpha.meta", ec);
         if (is_case_sensitive) {
             check(st.total_bytes == 5u &&
+                      st.skipped_case_collisions == 1u &&
+                      !st.case_collisions.empty() &&
+                      st.case_collisions.front().find("kept '") != std::string::npos &&
+                      st.case_collisions.front().find("Alpha.meta") != std::string::npos &&
+                      st.case_collisions.front().find("skipped '") != std::string::npos &&
+                      st.case_collisions.front().find("alpha.meta") != std::string::npos &&
                       scan_idx.resolve("common:/data/alpha.meta", resolved) &&
                       resolved.find("Alpha.meta") != std::string::npos,
                   "hardening: case-collision scan picks deterministic winner and exact total_bytes");
@@ -2460,6 +2481,18 @@ void test_animation_preflight_and_catalog() {
     check(!cyclic.ok && cyclic.reason != nullptr && std::strstr(cyclic.reason, "cyclic") != nullptr &&
               cyclic.clips.empty(),
           "cyclic zcd bucket list is rejected");
+    auto empty_pages = sys;
+    empty_pages[0x388u] = 0u;
+    const auto no_pages = parse_zcd_system_image(empty_pages.data(), empty_pages.size(), "fallback", 0u);
+    check(!no_pages.ok && no_pages.reason != nullptr && std::strstr(no_pages.reason, "virtual pages") != nullptr,
+          "zcd pgBasePageMap with zero virtual pages is rejected");
+    auto huge_buckets = sys;
+    const uint32_t too_many = static_cast<uint32_t>(kMaxClipBuckets) + 1u;
+    std::memcpy(huge_buckets.data() + 0x50u, &too_many, sizeof(too_many));
+    const auto implausible = parse_zcd_system_image(huge_buckets.data(), huge_buckets.size(), "fallback", 0u);
+    check(!implausible.ok && implausible.reason != nullptr &&
+              std::strstr(implausible.reason, "plausible") != nullptr,
+          "zcd bucket count above 4096 is rejected");
 
     AnimStreamCatalog catalog;
     StreamEntry entry{};
@@ -2494,6 +2527,38 @@ void test_animation_preflight_and_catalog() {
     check(again == need && std::string(full.data()) == json,
           "copy_snapshot_json round-trips the catalog JSON");
     check(catalog.copy_snapshot_json(nullptr, 0u) == need, "NULL snapshot buffer only reports the length");
+    const auto paired = catalog.published_snapshot();
+    check(paired && paired->generation == catalog.generation() && paired->json == json,
+          "published catalog generation and JSON are one snapshot");
+    {
+        std::atomic<int> bad_snaps{0};
+        std::atomic<bool> run{true};
+        std::thread writer([&]() {
+            for (int i = 0; i < 80 && run.load(); ++i) {
+                catalog.record(kNetworkDefFileTypeId, "mrf", "wave", static_cast<uint32_t>(i + 1),
+                               9u, false, u8(good_mrf_path));
+            }
+        });
+        std::thread reader([&]() {
+            for (int i = 0; i < 80; ++i) {
+                const uint64_t before_gen = catalog.generation();
+                const auto mid = catalog.published_snapshot();
+                const uint64_t after_gen = catalog.generation();
+                char buf[32];
+                const std::size_t n = catalog.copy_snapshot_json(buf, sizeof(buf));
+                const bool torn = before_gen == after_gen &&
+                                  (!mid || mid->generation != before_gen || mid->json.empty() ||
+                                   mid->json.front() != '[' || mid->json.back() != ']');
+                if (torn || n == 0u || buf[sizeof(buf) - 1u] != '\0') {
+                    bad_snaps.fetch_add(1);
+                }
+            }
+        });
+        writer.join();
+        run.store(false);
+        reader.join();
+        check(bad_snaps.load() == 0, "catalog ABI snapshot stays a complete JSON array under concurrent record");
+    }
 
     AnimCatalogEntry escaped{};
     escaped.file_type_id = kNetworkDefFileTypeId;
@@ -2528,6 +2593,24 @@ void test_animation_preflight_and_catalog() {
     check(index.get_entry(bad_idx, failed) && failed.state == StreamEntryState::Failed &&
               !events.empty() && events.front() == StreamEventKind::BindFailed,
           "bad zcd is marked Failed and emits BindFailed");
+    std::size_t cycle_idx = 0u;
+    check(index.add_entry(u8(cycle_path), "cycle", "zcd", 0u, &cycle_idx), "cyclic zcd can be indexed");
+    backend.raw_files[u8(cycle_path)] = {10u, {kClipDictFileTypeId, 2u, 2u, true}};
+    events.clear();
+    failures = 0u;
+    check(router.bind_pending(&failures) == 0u && failures == 1u, "bind_pending refuses a cyclic zcd before RawStreamer");
+    StreamEntry cycle_entry{};
+    check(index.get_entry(cycle_idx, cycle_entry) && cycle_entry.state == StreamEntryState::Failed &&
+              !events.empty() && events.front() == StreamEventKind::BindFailed,
+          "cyclic zcd is marked Failed and emits BindFailed");
+    std::size_t good_idx = 0u;
+    check(index.add_entry(u8(zcd_path), "custom@bone", "zcd", 0u, &good_idx), "valid zcd can be indexed");
+    backend.raw_files[u8(zcd_path)] = {11u, {kClipDictFileTypeId, 3u, 3u, true}};
+    failures = 0u;
+    check(router.bind_pending(&failures) == 1u && failures == 0u, "bind_pending accepts a zcd with a real clip table");
+    StreamEntry good_entry{};
+    check(index.get_entry(good_idx, good_entry) && good_entry.state == StreamEntryState::BoundToRaw,
+          "valid zcd is bound after the clip-table guardrail");
 
     std::vector<uint8_t> zfd(32u, 0u);
     put_u32(zfd, 0u, kRsc8Magic);
@@ -2561,6 +2644,115 @@ void test_animation_preflight_and_catalog() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_stream_path_and_map_guardrails() {
+    using namespace vise_vfs;
+    const auto root = std::filesystem::temp_directory_path() / "vise_vfs_unit_stream_guard";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "packA", ec);
+    std::filesystem::create_directories(root / "packB", ec);
+    {
+        std::ofstream(root / "packA" / "foo.zcd", std::ios::binary) << "a";
+        std::ofstream(root / "packB" / "Foo.ZCD", std::ios::binary) << "bb";
+        const std::filesystem::path unicode_name =
+            root / std::filesystem::path(std::u8string(u8"caf\u00e9.zft"));
+        std::ofstream(unicode_name, std::ios::binary) << "utf8";
+    }
+
+    StreamIndex index;
+    const auto stats = index.scan(root);
+    check(stats.file_count == 2u && stats.skipped_stem_collisions == 1u &&
+              stats.stem_collisions.size() == 1u,
+          "duplicate foo.zcd stems collapse to the first sorted path");
+    bool named_winner = false;
+    for (const auto& note : stats.stem_collisions) {
+        if (note.find("foo.zcd kept '") != std::string::npos &&
+            note.find("packA") != std::string::npos &&
+            note.find("skipped '") != std::string::npos) {
+            named_winner = true;
+        }
+    }
+    check(named_winner, "stem collision warning names the pack that won and the pack that was skipped");
+    const auto entries = index.snapshot_entries();
+    bool saw_unicode = false;
+    bool saw_foo = false;
+    for (const auto& entry : entries) {
+        if (entry.stem == "foo" && entry.ext == "zcd") {
+            saw_foo = entry.local_utf8_path.find("packA") != std::string::npos;
+        }
+        if (entry.stem == "caf\xC3\xA9" && entry.ext == "zft") {
+            saw_unicode = true;
+        }
+    }
+    check(saw_foo && saw_unicode, "UTF-8 stream names are indexed and the winning stem is packA/foo.zcd");
+
+    auto write_rsc = [](const std::filesystem::path& path, uint32_t version, uint32_t sys_size,
+                        uint64_t name_hash, std::size_t physical) {
+        std::vector<uint8_t> bytes(physical, 0u);
+        const uint32_t magic = kRsc8Magic;
+        const uint32_t sys_flags = (sys_size & 0x7FFFFFF0u) | ((version >> 4) & 0xFu);
+        const uint32_t gfx_flags = version & 0xFu;
+        if (bytes.size() >= 16u) {
+            std::memcpy(bytes.data(), &magic, 4u);
+            std::memcpy(bytes.data() + 4u, &version, 4u);
+            std::memcpy(bytes.data() + 8u, &sys_flags, 4u);
+            std::memcpy(bytes.data() + 12u, &gfx_flags, 4u);
+        }
+        if (bytes.size() >= 16u + 0x18u) {
+            std::memcpy(bytes.data() + 16u + 0x10u, &name_hash, 8u);
+        }
+        std::ofstream(path, std::ios::binary).write(
+            reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    const auto good_zmap = root / "packA" / "tile.zmap";
+    const auto bad_hash = root / "packA" / "zero.zmap";
+    const auto short_zmap = root / "packA" / "short.zmap";
+    const auto good_zbn = root / "packA" / "tile.zbn";
+    const auto bad_zbn = root / "packA" / "old.zbn";
+    write_rsc(good_zmap, 0x11u, 0x20u, 0x1122334455667788ULL, 16u + 0x20u);
+    write_rsc(bad_hash, 0x11u, 0x20u, 0u, 16u + 0x20u);
+    write_rsc(short_zmap, 0x11u, 0x100u, 0x1ULL, 40u);
+    write_rsc(good_zbn, kStaticBoundsResourceVersion, 0x20u, 0x1ULL, 16u + 0x20u);
+    write_rsc(bad_zbn, 0x30u, 0x20u, 0x1ULL, 16u + 0x20u);
+
+    const auto u8 = [](const std::filesystem::path& path) {
+        const auto bytes = path.u8string();
+        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    const auto zmap_ok = validate_map_loose_file(u8(good_zmap), "zmap");
+    const auto zmap_hash = validate_map_loose_file(u8(bad_hash), "zmap");
+    const auto zmap_short = validate_map_loose_file(u8(short_zmap), "zmap");
+    const auto zbn_ok = validate_map_loose_file(u8(good_zbn), "zbn");
+    const auto zbn_ver = validate_map_loose_file(u8(bad_zbn), "zbn");
+    check(zmap_ok.ok && zmap_ok.name_hash64 == 0x1122334455667788ULL && zmap_ok.resource_version == 0x11u,
+          "zmap with RSC8 header and nonzero name hash64 passes");
+    check(!zmap_hash.ok && zmap_hash.reason != nullptr && std::strstr(zmap_hash.reason, "hash64") != nullptr,
+          "zmap with a zero name hash64 is rejected");
+    check(!zmap_short.ok && zmap_short.reason != nullptr && std::strstr(zmap_short.reason, "truncated") != nullptr,
+          "truncated zmap is rejected");
+    check(zbn_ok.ok && zbn_ok.resource_version == kStaticBoundsResourceVersion,
+          "zbn RSC8 version 47 passes");
+    check(!zbn_ver.ok && zbn_ver.reason != nullptr && std::strstr(zbn_ver.reason, "47") != nullptr,
+          "zbn with a different RSC8 version is rejected");
+
+    StreamIndex map_index;
+    std::size_t bad_idx = 0u;
+    check(map_index.add_entry(u8(bad_hash), "zero", "zmap", 64u, &bad_idx), "bad zmap can be indexed");
+    MockStreamBackend backend;
+    backend.raw_files[u8(bad_hash)] = {7u, {kMapDataFileTypeId, 1u, 1u, true, 0x11u}};
+    std::vector<StreamEventKind> events;
+    StreamRouter router(&map_index, &backend, &mock_stream_log_collector, &events);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 0u && failures == 1u && backend.raw_files.count(u8(bad_hash)) == 1u,
+          "bind_pending skips a corrupt zmap before RawStreamer");
+    StreamEntry failed{};
+    check(map_index.get_entry(bad_idx, failed) && failed.state == StreamEntryState::Failed &&
+              !events.empty() && events.front() == StreamEventKind::BindFailed,
+          "corrupt zmap is marked Failed and logs BindFailed");
+
+    std::filesystem::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -2581,6 +2773,7 @@ int main() {
     test_libcxx_atomic_and_edge_hardening();
     test_readable_regions_cache();
     test_animation_preflight_and_catalog();
+    test_stream_path_and_map_guardrails();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);

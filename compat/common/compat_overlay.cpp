@@ -122,6 +122,7 @@ bool CompatOverlayState::add_image(uint32_t texture_id, float x, float y, float 
                                  [texture_id](const TextureRecord& rec) { return rec.id == texture_id; });
     if (it == textures_.end())
         return false;
+    touch_memory_locked(it);
     if (pending_.size() >= max_draw_commands)
         return false;
     try {
@@ -301,6 +302,179 @@ std::string CompatOverlayState::texture_path(uint32_t texture_id) const
             return rec.resolved_utf8;
     }
     return {};
+}
+
+void CompatOverlayState::bgra_premul_to_rgba8(uint32_t bgra, uint8_t rgba[4]) noexcept
+{
+    if (!rgba)
+        return;
+    const uint32_t b = bgra & 0xFFu;
+    const uint32_t g = (bgra >> 8u) & 0xFFu;
+    const uint32_t r = (bgra >> 16u) & 0xFFu;
+    const uint32_t a = (bgra >> 24u) & 0xFFu;
+    auto unpremul = [a](uint32_t channel) noexcept -> uint8_t {
+        if (a == 0u || a == 255u)
+            return static_cast<uint8_t>(channel);
+        const uint32_t scaled = (channel * 255u + a / 2u) / a;
+        return static_cast<uint8_t>(scaled > 255u ? 255u : scaled);
+    };
+    rgba[0] = unpremul(r);
+    rgba[1] = unpremul(g);
+    rgba[2] = unpremul(b);
+    rgba[3] = static_cast<uint8_t>(a);
+}
+
+bool CompatOverlayState::decode_bgra_premul(const uint32_t* bgra, int width, int height,
+                                            std::vector<uint8_t>& rgba, uint32_t& out_w,
+                                            uint32_t& out_h)
+{
+    if (!bgra || width < 1 || height < 1 || width > max_pixel_edge || height > max_pixel_edge)
+        return false;
+    const uint64_t count = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (count > max_pixel_count)
+        return false;
+    const uint64_t bytes = count * 4ull;
+    if (bytes > static_cast<uint64_t>(SIZE_MAX))
+        return false;
+    rgba.resize(static_cast<std::size_t>(bytes));
+    for (uint64_t i = 0; i < count; ++i) {
+        const std::size_t index = static_cast<std::size_t>(i);
+        bgra_premul_to_rgba8(bgra[index], rgba.data() + index * 4u);
+    }
+    out_w = static_cast<uint32_t>(width);
+    out_h = static_cast<uint32_t>(height);
+    return true;
+}
+
+void CompatOverlayState::touch_memory_locked(std::vector<TextureRecord>::iterator it) noexcept
+{
+    if (it == textures_.end() || !it->memory)
+        return;
+    it->last_used = ++memory_use_stamp_;
+}
+
+void CompatOverlayState::evict_memory_textures_locked()
+{
+    std::size_t memory_count = 0u;
+    for (const auto& rec : textures_) {
+        if (rec.memory)
+            ++memory_count;
+    }
+    while (memory_count >= max_memory_textures) {
+        auto victim = textures_.end();
+        for (auto it = textures_.begin(); it != textures_.end(); ++it) {
+            if (!it->memory)
+                continue;
+            if (victim == textures_.end() || it->last_used < victim->last_used ||
+                (it->last_used == victim->last_used && it->id < victim->id)) {
+                victim = it;
+            }
+        }
+        if (victim == textures_.end())
+            break;
+        textures_.erase(victim);
+        --memory_count;
+    }
+}
+
+int CompatOverlayState::create_texture_from_pixels(const uint32_t* bgra, int width, int height) noexcept
+{
+    std::vector<uint8_t> rgba;
+    uint32_t out_w = 0u;
+    uint32_t out_h = 0u;
+    try {
+        if (!decode_bgra_premul(bgra, width, height, rgba, out_w, out_h))
+            return -1;
+        std::scoped_lock lock(mutex_);
+        evict_memory_textures_locked();
+        if (textures_.size() >= max_textures)
+            return -1;
+        const uint32_t id = next_texture_id_++;
+        if (next_texture_id_ == 0u)
+            next_texture_id_ = 1u;
+        TextureRecord rec;
+        rec.id = id;
+        rec.memory = true;
+        rec.width = out_w;
+        rec.height = out_h;
+        rec.pixels = std::move(rgba);
+        rec.last_used = ++memory_use_stamp_;
+        textures_.push_back(std::move(rec));
+        return static_cast<int>(id);
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool CompatOverlayState::update_memory_texture(uint32_t texture_id, const uint32_t* bgra, int width,
+                                               int height) noexcept
+{
+    if (texture_id == 0u)
+        return false;
+    std::vector<uint8_t> rgba;
+    uint32_t out_w = 0u;
+    uint32_t out_h = 0u;
+    try {
+        if (!decode_bgra_premul(bgra, width, height, rgba, out_w, out_h))
+            return false;
+        std::scoped_lock lock(mutex_);
+        const auto it = std::find_if(textures_.begin(), textures_.end(),
+                                     [texture_id](const TextureRecord& rec) { return rec.id == texture_id; });
+        if (it == textures_.end() || !it->memory)
+            return false;
+        it->pixels = std::move(rgba);
+        it->width = out_w;
+        it->height = out_h;
+        it->last_used = ++memory_use_stamp_;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool CompatOverlayState::release_texture(uint32_t texture_id) noexcept
+{
+    if (texture_id == 0u)
+        return false;
+    try {
+        std::scoped_lock lock(mutex_);
+        const auto it = std::find_if(textures_.begin(), textures_.end(),
+                                     [texture_id](const TextureRecord& rec) { return rec.id == texture_id; });
+        if (it == textures_.end() || !it->memory)
+            return false;
+        textures_.erase(it);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool CompatOverlayState::texture_is_memory(uint32_t texture_id) const noexcept
+{
+    if (texture_id == 0u)
+        return false;
+    std::scoped_lock lock(mutex_);
+    const auto it = std::find_if(textures_.begin(), textures_.end(),
+                                 [texture_id](const TextureRecord& rec) { return rec.id == texture_id; });
+    return it != textures_.end() && it->memory;
+}
+
+bool CompatOverlayState::copy_memory_pixels(uint32_t texture_id, std::vector<uint8_t>& rgba,
+                                            uint32_t& width, uint32_t& height) const noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        const auto it = std::find_if(textures_.begin(), textures_.end(),
+                                     [texture_id](const TextureRecord& rec) { return rec.id == texture_id; });
+        if (it == textures_.end() || !it->memory)
+            return false;
+        rgba = it->pixels;
+        width = it->width;
+        height = it->height;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void CompatOverlayState::push_notification(std::string_view utf8, int32_t duration_ms) noexcept

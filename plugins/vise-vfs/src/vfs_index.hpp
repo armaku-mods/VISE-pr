@@ -98,10 +98,13 @@ struct ScanStats {
     std::size_t skipped_long_paths = 0u;
     std::size_t skipped_invalid_paths = 0u;
     std::size_t skipped_rpf_files = 0u;
+    std::size_t skipped_case_collisions = 0u;
     std::uintmax_t total_bytes = 0u;
     bool root_exists = false;
     bool hit_file_limit = false;
     std::vector<std::string> mounts;
+    // "key kept 'winner' skipped 'loser'" — first sorted path wins.
+    std::vector<std::string> case_collisions;
 };
 
 struct VfsCounters {
@@ -464,6 +467,22 @@ public:
                   });
 
         for (auto& c : candidates) {
+            const auto existing = next_map.find(c.key);
+            if (existing != next_map.end()) {
+                ++stats.skipped_case_collisions;
+                if (stats.case_collisions.size() < 32u) {
+                    std::string note;
+                    note.reserve(c.key.size() + existing->second.size() + c.utf8_local.size() + 24u);
+                    note.append(c.key);
+                    note.append(" kept '");
+                    note.append(existing->second);
+                    note.append("' skipped '");
+                    note.append(c.utf8_local);
+                    note.push_back('\'');
+                    stats.case_collisions.push_back(std::move(note));
+                }
+                continue;
+            }
             const auto [it_ins, inserted] = next_map.emplace(std::move(c.key), std::move(c.utf8_local));
             (void)it_ins;
             if (inserted) {

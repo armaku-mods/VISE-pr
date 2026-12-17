@@ -10648,26 +10648,44 @@ vise_status_t texture_set_release_impl(GameUiRuntime& runtime, uint64_t key) noe
 }
 
 // Every hold back to the game, when VISE unloads. Off the game thread nothing
-// can be asked: the sets stay loaded until the game exits.
-void release_texture_sets(GameUiRuntime& runtime) noexcept
+// can be asked: the record stays so a later game-thread tick can retry.
+// False when any hold is still outstanding; one whose release faulted is lost,
+// not outstanding: it is reported and never tried again.
+bool release_texture_sets(GameUiRuntime& runtime) noexcept
 {
     std::lock_guard<std::mutex> guard(runtime.texture_set_mutex);
     const bool can_call = texture_set_calls_ready(runtime) && texture_set_thread_ok(runtime);
     auto& calls = runtime.game.texture_sets;
     uint32_t kept = 0u;
+    uint32_t lost = 0u;
     for (auto& held : runtime.texture_sets) {
         if (held.key == 0u)
             continue;
-        if (!can_call || calls.release(calls.user, held.object) <= 0)
+        // release == 0 means the game did not take the set back. Wiping the
+        // slot would drop the only handle a later tick could retry with.
+        const int32_t released = can_call ? calls.release(calls.user, held.object) : 0;
+        if (released == 0) {
             ++kept;
+            continue;
+        }
+        if (released < 0)
+            ++lost;
         held = {};
     }
+    char line[128];
     if (kept != 0u) {
-        char line[128];
-        std::snprintf(line, sizeof(line), "game ui: %u texture sets not given back (%s)", kept,
-                      can_call ? "a game call failed" : "VISE unloaded off the game thread");
+        std::snprintf(line, sizeof(line),
+                      "game ui: %u texture sets stay loaded (release did not run)",
+                      kept);
         report(runtime, line);
     }
+    if (lost != 0u) {
+        std::snprintf(line, sizeof(line),
+                      "game ui: %u texture sets not given back (a game call failed)",
+                      lost);
+        report(runtime, line);
+    }
+    return kept == 0u;
 }
 
 } // namespace
@@ -17188,7 +17206,9 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
         return;
     }
     runtime.texture_sets_closing.store(true, std::memory_order_release);
-    release_texture_sets(runtime);
+    // Holds left in place (wrong thread, or release returned 0) must be tried
+    // again on a later tick. Marking the request done would skip that.
+    const bool texture_sets_clear = release_texture_sets(runtime);
     release_map_row_opening_holds(runtime);
     try {
         std::lock_guard<std::mutex> guard(runtime.map_rows_mutex);
@@ -17207,7 +17227,8 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
         return;
     }
     drain_map_row_picture_releases(runtime);
-    if (runtime.map_row_has_pending_releases.load(std::memory_order_acquire))
+    if (!texture_sets_clear ||
+        runtime.map_row_has_pending_releases.load(std::memory_order_acquire))
         return;
     runtime.texture_set_release_done.store(asked, std::memory_order_release);
     if (runtime.texture_set_release_asked.load(std::memory_order_acquire) == asked)

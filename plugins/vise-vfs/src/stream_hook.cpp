@@ -732,17 +732,13 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                 continue;
             }
 
-            if (is_animation_loose_ext(entry.ext)) {
-                const AnimValidateResult pre = validate_animation_loose_file(entry.local_utf8_path, entry.ext);
-                if (!pre.ok) {
-                    index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
-                    index->record_bind_failure();
-                    ++fail_count;
-                    emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
-                                    entry.local_utf8_path.c_str(),
-                                    pre.reason != nullptr ? pre.reason : "animation stream rejected");
-                    continue;
-                }
+            if (const char* rejected = preflight_stream_file(entry.local_utf8_path, entry.ext)) {
+                index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index->record_bind_failure();
+                ++fail_count;
+                emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
+                                entry.local_utf8_path.c_str(), rejected);
+                continue;
             }
 
             uint16_t raw_idx = kInvalidRawEntryIndex;

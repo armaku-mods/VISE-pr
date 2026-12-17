@@ -482,10 +482,246 @@ run_manage_capturing() {
     return "$status"
 }
 
+# True for /, //, and Windows drive roots. Never scan these.
+is_filesystem_root() {
+    local dir="$1"
+    case "$dir" in
+        ""|/|//|.)
+            return 0
+            ;;
+    esac
+    local parent
+    parent="$(dirname -- "$dir")"
+    [ "$parent" = "$dir" ]
+}
+
+# Nearest PengVIn root at or above start. Generic run.sh files do not qualify.
+pengvin_tree_root() {
+    local start="$1"
+    local probe parent base base_lc
+    [ -n "$start" ] || return 1
+    [ -d "$start" ] || return 1
+    probe="$(cd -- "$start" && pwd -P)" || return 1
+    while ! is_filesystem_root "$probe"; do
+        base="$(basename -- "$probe")"
+        base_lc="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+        if [ -f "$probe/pengvin.toml" ] || [ -e "$probe/pengvin" ] || \
+           [ -e "$probe/pengvin-linux" ] || [ -e "$probe/pengvin.exe" ]; then
+            printf '%s' "$probe"
+            return 0
+        fi
+        case "$base_lc" in
+            pengvin*)
+                printf '%s' "$probe"
+                return 0
+                ;;
+        esac
+        if [ -f "$probe/run.sh" ] && grep -q -i 'pengvin' "$probe/run.sh" 2>/dev/null; then
+            printf '%s' "$probe"
+            return 0
+        fi
+        parent="$(dirname -- "$probe")"
+        [ "$parent" = "$probe" ] && return 1
+        probe="$parent"
+    done
+    return 1
+}
+
+# Warn when libvise_core.so / libvise-luau.so was copied into PengVIn's manager folder.
+warn_pengvin_mods_manager_drop() {
+    local start="$1"
+    local root path
+    local -a hits=()
+    root="$(pengvin_tree_root "$start" || true)"
+    [ -n "$root" ] || return 0
+    while IFS= read -r -d '' path; do
+        case "$path" in
+            */mods/*|*/mods|*/Mods/*|*/Mods)
+                hits+=("$path")
+                ;;
+        esac
+    done < <(find "$root" -maxdepth 6 -type f \
+        \( -name 'libvise_core.so' -o -name 'libvise-luau.so' \) -print0 2>/dev/null || true)
+    [ "${#hits[@]}" -gt 0 ] || return 0
+    printf 'Warning: VISE libraries were found inside a PengVIn mods/ manager folder:\n' >&2
+    for path in "${hits[@]}"; do
+        printf '  %s\n' "$path" >&2
+    done
+    printf 'That folder uses PengVIn'\''s own plugin ABI. VISE does not load from mods/ or Mods/.\n' >&2
+    printf 'Move the libraries out of the manager folder.\n' >&2
+    printf 'Native ELF: place libvise_core.so beside the runner and launch with LD_PRELOAD:\n' >&2
+    printf '  LD_PRELOAD="$PWD/libvise_core.so" ./pengvin\n' >&2
+    printf 'Proton / Wine (PengVIn run.sh): install the Windows bundle beside the .exe and launch with:\n' >&2
+    printf '  ./run.sh play '\''WINEDLLOVERRIDES=mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d'\''\n' >&2
+    return 0
+}
+
+windows_bundle_on_proton() {
+    local target="$1"
+    local dir="$target"
+    local i
+    local has_windows=0
+    local has_proton=0
+    [ -n "$target" ] || return 1
+    [ -d "$target" ] || return 1
+    if [ -f "$target/xinput1_4.dll" ] || [ -f "$target/vise_core.dll" ]; then
+        has_windows=1
+    fi
+    for i in 1 2 3 4 5 6 7 8; do
+        is_filesystem_root "$dir" && break
+        if [ -f "$dir/run.sh" ] || [ -e "$dir/pengvin.exe" ] || [ -f "$dir/pengvin.toml" ]; then
+            has_proton=1
+        fi
+        local parent
+        parent="$(dirname -- "$dir")"
+        [ "$parent" = "$dir" ] && break
+        dir="$parent"
+    done
+    if [ "$has_windows" -eq 0 ] && [ "$has_proton" -eq 1 ]; then
+        local dll
+        dll="$(find "$target" -maxdepth 5 -type f \( -name 'xinput1_4.dll' -o -name 'vise_core.dll' \) -print 2>/dev/null | head -n 1 || true)"
+        if [ -n "$dll" ]; then
+            has_windows=1
+        fi
+    fi
+    [ "$has_windows" -eq 1 ] && [ "$has_proton" -eq 1 ]
+}
+
+check_proton_winedlloverrides() {
+    local target="$1"
+    local overrides
+    windows_bundle_on_proton "$target" || return 0
+    overrides="${WINEDLLOVERRIDES-}"
+    case "$overrides" in
+        *xinput1_4=n,b*)
+            printf 'Wine/Proton WINEDLLOVERRIDES includes xinput1_4=n,b.\n'
+            ;;
+        *)
+            printf 'Warning: Windows VISE bundle on Proton/Wine is missing WINEDLLOVERRIDES="xinput1_4=n,b".\n' >&2
+            printf 'Current WINEDLLOVERRIDES: %s\n' "${overrides:-<unset>}" >&2
+            printf 'Launch PengVIn with Proton run.sh:\n' >&2
+            printf '  ./run.sh play '\''WINEDLLOVERRIDES=mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d'\''\n' >&2
+            ;;
+    esac
+    return 0
+}
+
+check_libvise_core_executable() {
+    local target="$1"
+    local so="$target/libvise_core.so"
+    [ -n "$target" ] || return 0
+    [ -f "$so" ] || return 0
+    if [ -L "$so" ]; then
+        printf 'Warning: %s is a symlink. Keep a regular libvise_core.so beside the runner for LD_PRELOAD.\n' "$so" >&2
+        return 0
+    fi
+    if [ -x "$so" ]; then
+        printf 'libvise_core.so is executable.\n'
+    else
+        printf 'Warning: %s is not executable.\n' "$so" >&2
+        printf 'Fix: chmod +x "%s"\n' "$so" >&2
+        printf 'Native launch: LD_PRELOAD="$PWD/libvise_core.so" ./pengvin\n' >&2
+    fi
+    return 0
+}
+
+warn_overlay_disabled_with_vicehook() {
+    local target="$1"
+    local ini="$target/vise.ini"
+    [ -n "$target" ] || return 0
+    [ -f "$ini" ] || return 0
+    "$PYTHON_BIN" - "$ini" "$target" <<'PY'
+import sys
+from pathlib import Path
+
+ini_path, target_raw = sys.argv[1], sys.argv[2]
+try:
+    text = Path(ini_path).read_text(encoding="utf-8", errors="replace")
+except OSError as exc:
+    print(f"Warning: could not read vise.ini: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+last = None
+for raw_line in text.splitlines():
+    line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+    if "=" not in line:
+        continue
+    key, _, value = line.partition("=")
+    if key.strip().lower() != "enable_overlay":
+        continue
+    last = value.strip().strip("\"'").lower()
+
+if last not in {"false", "0", "no", "off"}:
+    sys.exit(0)
+
+plugins = Path(target_raw) / "plugins"
+if not plugins.is_dir():
+    sys.exit(0)
+
+found = []
+try:
+    entries = sorted(plugins.iterdir(), key=lambda item: item.name.lower())
+except OSError:
+    sys.exit(0)
+
+for entry in entries:
+    try:
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if entry.parent.name == ".disabled":
+            continue
+    except OSError:
+        continue
+    name = entry.name.lower()
+    hit = "vicehook" in name or "kerosene" in name
+    if not hit:
+        try:
+            size = entry.stat().st_size
+        except OSError:
+            continue
+        if size > 8 * 1024 * 1024:
+            continue
+        try:
+            blob = entry.read_bytes()
+        except OSError:
+            continue
+        hit = b"ViceHook" in blob
+    if hit:
+        found.append(entry)
+
+if not found:
+    sys.exit(0)
+
+print(
+    "Warning: vise.ini has enable_overlay = false but ViceHook plugins are present.",
+    file=sys.stderr,
+)
+for entry in found:
+    print(f"  {entry}", file=sys.stderr)
+print(
+    "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render.",
+    file=sys.stderr,
+)
+PY
+    return 0
+}
+
+linux_install_checks() {
+    local target="$1"
+    [ -n "$target" ] || return 0
+    [ -d "$target" ] || return 0
+    warn_pengvin_mods_manager_drop "$target"
+    check_proton_winedlloverrides "$target"
+    check_libvise_core_executable "$target"
+    warn_overlay_disabled_with_vicehook "$target"
+    return 0
+}
+
 run_install() {
     local target="$1"
     local effective_bundle
     effective_bundle="$(resolve_bundle_arg)"
+    linux_install_checks "$target"
 
     local cmd=("$PYTHON_BIN" "$MANAGE_PY" install --platform "$PLATFORM")
     if [ -n "$target" ]; then
@@ -528,12 +764,17 @@ run_install() {
     fi
     if [ -n "$resolved" ]; then
         sync_menu_locales install "$resolved" "$effective_bundle"
+        if [ "$resolved" != "$target" ]; then
+            linux_install_checks "$resolved"
+        fi
     fi
 }
 
 run_doctor() {
     local target="$1"
     [ -n "$target" ] || die "Specify a runner directory for --doctor (e.g. ./Install-VISE.sh --doctor ~/Games/PengVIn)."
+
+    linux_install_checks "$target"
 
     local cmd=("$PYTHON_BIN" "$MANAGE_PY" doctor --target "$target" --platform "$PLATFORM")
     if [ "$JSON_OUT" -eq 1 ]; then

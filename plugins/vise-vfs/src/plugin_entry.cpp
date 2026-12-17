@@ -404,6 +404,16 @@ void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats&
                       st.skipped_symlinks);
         log_msg(rt.host, VISE_LOG_WARN, warn);
     }
+    if (st.skipped_stem_collisions > 0u) {
+        char warn[192];
+        std::snprintf(warn, sizeof(warn),
+                      "[vise-vfs] skipped %zu duplicate stream stem(s); first sorted path wins",
+                      st.skipped_stem_collisions);
+        log_msg(rt.host, VISE_LOG_WARN, warn);
+        for (const auto& note : st.stem_collisions) {
+            log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] stem collision: " + note);
+        }
+    }
 }
 
 void log_stream_sync_summary(VfsRuntime& rt, const vise_vfs::StreamSyncSummary& s) {
@@ -468,6 +478,16 @@ void format_scan_summary(VfsRuntime& rt, const vise_vfs::ScanStats& st, const ch
                       "[vise-vfs] skipped %zu symlink(s) in mods/ for safety",
                       st.skipped_symlinks);
         log_msg(rt.host, VISE_LOG_WARN, warn);
+    }
+    if (st.skipped_case_collisions > 0u) {
+        char warn[192];
+        std::snprintf(warn, sizeof(warn),
+                      "[vise-vfs] skipped %zu case-folded mount collision(s); first sorted path wins",
+                      st.skipped_case_collisions);
+        log_msg(rt.host, VISE_LOG_WARN, warn);
+        for (const auto& note : st.case_collisions) {
+            log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] mount collision: " + note);
+        }
     }
 }
 

@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -541,12 +542,86 @@ int test_present_reentrancy()
     return 0;
 }
 
+int test_swapchain_edge_policy()
+{
+    using vise::core::Dx12ClientSizeKind;
+    using vise::core::Dx12DeviceLossAction;
+    using vise::core::classify_dx12_device_loss;
+    using vise::core::classify_overlay_client_size;
+    using vise::core::is_dxgi_device_lost;
+    using vise::core::kOverlayMaxClientExtent;
+    using vise::core::resolve_swapchain_buffer_count;
+    using vise::core::should_retarget_output_window;
+
+    if (resolve_swapchain_buffer_count(0u, 2u, 16u) != 2u ||
+        resolve_swapchain_buffer_count(0u, 3u, 16u) != 3u)
+        return fail("ResizeBuffers buffer count 0 must keep the current count");
+    if (resolve_swapchain_buffer_count(3u, 2u, 16u) != 3u ||
+        resolve_swapchain_buffer_count(2u, 3u, 16u) != 2u)
+        return fail("frame-gen buffer count must follow 2 <-> 3+");
+    if (resolve_swapchain_buffer_count(0u, 0u, 16u) != 0u ||
+        resolve_swapchain_buffer_count(17u, 2u, 16u) != 0u ||
+        resolve_swapchain_buffer_count(1u, 2u, 0u) != 0u)
+        return fail("empty or over-cap buffer counts must be rejected");
+
+    const auto minimized = classify_overlay_client_size(int64_t{0}, int64_t{1080});
+    const auto negative = classify_overlay_client_size(int64_t{-4}, int64_t{16});
+    const auto ok = classify_overlay_client_size(int64_t{1920}, int64_t{1080});
+    const auto capped = classify_overlay_client_size(
+        static_cast<int64_t>(kOverlayMaxClientExtent), int64_t{16});
+    const auto huge = classify_overlay_client_size(
+        static_cast<int64_t>(kOverlayMaxClientExtent) + 1, int64_t{16});
+    const auto nan = classify_overlay_client_size(
+        std::numeric_limits<double>::quiet_NaN(), 1080.0);
+    const auto inf = classify_overlay_client_size(
+        std::numeric_limits<double>::infinity(), 1080.0);
+    if (minimized.kind != Dx12ClientSizeKind::minimized || minimized.width != 0u ||
+        negative.kind != Dx12ClientSizeKind::minimized)
+        return fail("0x0 / negative client rects must count as minimized");
+    if (ok.kind != Dx12ClientSizeKind::usable || ok.width != 1920u || ok.height != 1080u ||
+        capped.kind != Dx12ClientSizeKind::usable)
+        return fail("in-range client rect was rejected");
+    if (huge.kind != Dx12ClientSizeKind::bogus || nan.kind != Dx12ClientSizeKind::bogus ||
+        inf.kind != Dx12ClientSizeKind::bogus)
+        return fail("huge or non-finite client rects must be rejected");
+
+    if (is_dxgi_device_lost(DXGI_ERROR_DEVICE_REMOVED) == false ||
+        is_dxgi_device_lost(DXGI_ERROR_DEVICE_RESET) == false ||
+        is_dxgi_device_lost(DXGI_ERROR_DEVICE_HUNG) == false ||
+        is_dxgi_device_lost(S_OK) || is_dxgi_device_lost(E_FAIL))
+        return fail("device-lost HRESULT classification mismatch");
+    if (classify_dx12_device_loss(DXGI_ERROR_DEVICE_REMOVED, false, false) !=
+            Dx12DeviceLossAction::teardown_once ||
+        classify_dx12_device_loss(DXGI_ERROR_DEVICE_RESET, false, true) !=
+            Dx12DeviceLossAction::teardown_once ||
+        classify_dx12_device_loss(E_FAIL, false, false) != Dx12DeviceLossAction::none)
+        return fail("first device-lost result must tear down once, other errors must not");
+    if (classify_dx12_device_loss(S_OK, true, true) != Dx12DeviceLossAction::stay_down ||
+        classify_dx12_device_loss(DXGI_ERROR_DEVICE_REMOVED, true, true) !=
+            Dx12DeviceLossAction::stay_down)
+        return fail("a removed device must stay quiet until the device identity changes");
+    if (classify_dx12_device_loss(S_OK, true, false) != Dx12DeviceLossAction::allow_reinit)
+        return fail("a new device after removal must be allowed to initialize");
+
+    if (should_retarget_output_window(true, true, true) ||
+        !should_retarget_output_window(true, true, false) ||
+        !should_retarget_output_window(true, false, true) ||
+        !should_retarget_output_window(false, false, false))
+        return fail("output-window retarget policy mismatch");
+
+    std::printf("VISE DX12 swapchain edge policy: buffer-count, device-lost, "
+                "client clamp, and output-window retarget passed\n");
+    return 0;
+}
+
 int run()
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     return fail("VISE_HAS_IMGUI_OVERLAY is not enabled");
 #else
     if (const int rc = test_present_reentrancy(); rc != 0)
+        return rc;
+    if (const int rc = test_swapchain_edge_policy(); rc != 0)
         return rc;
 
     const std::filesystem::path plugin_path(ui_fixture_path);

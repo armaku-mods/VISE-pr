@@ -36,6 +36,7 @@ target_link_libraries(vise_compat_vicehook_headers INTERFACE
 
 if(WIN32)
     add_library(vise_compat_vicehook SHARED
+        vicehook/src/vh_pixel_textures.cpp
         vicehook/src/vicehook_dll.cpp
         vicehook/src/vicehook_flow.cpp
         vicehook/src/vicehook_pad.cpp
@@ -78,4 +79,17 @@ if(WIN32)
     else()
         target_compile_options(vise_compat_vicehook PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+endif()
+
+if(BUILD_TESTING)
+    add_executable(vise_compat_pixel_texture_tests tests/pixel_texture_tests.cpp)
+    target_link_libraries(vise_compat_pixel_texture_tests PRIVATE vise::compat_common)
+    target_compile_features(vise_compat_pixel_texture_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_compat_pixel_texture_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_compat_pixel_texture_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME vise.offline.compat.pixel_textures COMMAND vise_compat_pixel_texture_tests)
+    set_tests_properties(vise.offline.compat.pixel_textures PROPERTIES TIMEOUT 15)
 endif()

@@ -1022,8 +1022,12 @@ void OverlayDx12::render() {
     // The overlay keeps ImGui in the window's client space and scales its draw
     // data onto the real surface itself, so the menu is laid out and drawn in
     // that same design space.
-    const float screen_w = io.DisplaySize.x;
-    const float screen_h = io.DisplaySize.y;
+    const vise::core::Dx12ClientSize client = vise::core::classify_overlay_client_size(
+        static_cast<double>(io.DisplaySize.x), static_cast<double>(io.DisplaySize.y));
+    if (client.kind != vise::core::Dx12ClientSizeKind::usable)
+        return;
+    const float screen_w = static_cast<float>(client.width);
+    const float screen_h = static_cast<float>(client.height);
 
     ImFont* body = font_body_ ? overlay_->custom_font(font_body_) : nullptr;
     ImFont* bold = font_bold_ ? overlay_->custom_font(font_bold_) : nullptr;

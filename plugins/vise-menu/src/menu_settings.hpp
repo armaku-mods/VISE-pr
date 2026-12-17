@@ -41,19 +41,88 @@ inline constexpr std::size_t kMaxCustomBookmarks = 64u;
 inline constexpr std::uintmax_t kMaxSettingsFileBytes = 512u * 1024u;
 inline constexpr std::wstring_view kSettingsFileName = L"vise-menu-settings.json";
 
-inline constexpr std::array<int, 4> kAllowedToggleKeyVks = {
+inline constexpr std::array<int, 6> kAllowedToggleKeyVks = {
     0x2D, // VK_INSERT
     0x73, // VK_F4
     0x74, // VK_F5
+    0x77, // VK_F8
+    0x78, // VK_F9
     0x24, // VK_HOME
 };
 
-// The keys that open and close the menu for a toggle_vk setting.
-// Fresh installs default to Insert (0x2D) so F4 stays free for Kerosene.
-// Users who explicitly keep F4 (0x73) also keep Insert as a secondary key.
-[[nodiscard]] constexpr std::array<int, 2> menu_toggle_keys(int toggle_vk) noexcept {
+// 1 = Kerosene.asi is beside this plugin (Insert only). 0 = it is not (Insert and F4).
+// Starts at 1 so callers that have not probed yet keep Insert-only, matching shipped tests.
+inline std::atomic<int> g_menu_kerosene_coexists{1};
+inline std::atomic<bool> g_menu_kerosene_probed{false};
+
+// True when `Kerosene.asi` is a regular file in the same directory as `module_file`.
+[[nodiscard]] inline bool kerosene_asi_beside_module(const std::filesystem::path& module_file) noexcept {
+    try {
+        if (module_file.empty()) {
+            return false;
+        }
+        const auto dir = module_file.parent_path();
+        if (dir.empty()) {
+            return false;
+        }
+        std::error_code ec;
+        const auto sibling = dir / L"Kerosene.asi";
+        const auto st = std::filesystem::symlink_status(sibling, ec);
+        if (ec || st.type() == std::filesystem::file_type::not_found) {
+            return false;
+        }
+        if (std::filesystem::is_symlink(st)) {
+            return false;
+        }
+        return std::filesystem::is_regular_file(st);
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] inline bool menu_kerosene_coexists() noexcept {
+    if (!g_menu_kerosene_probed.load(std::memory_order_acquire)) {
+        return true;
+    }
+    return g_menu_kerosene_coexists.load(std::memory_order_acquire) != 0;
+}
+
+// Defined after the module-path helpers. Declared here so toggle-key callers can see it.
+inline void probe_menu_toggle_kerosene_asi() noexcept;
+
+[[nodiscard]] inline bool module_filename_is_vise_menu_asi(std::wstring_view name) noexcept {
+    constexpr std::wstring_view kPlugin{L"vise-menu.asi"};
+    if (name.size() != kPlugin.size()) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < kPlugin.size(); ++i) {
+        wchar_t c = name[i];
+        if (c >= L'A' && c <= L'Z') {
+            c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        if (c != kPlugin[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Keys that open and close the menu.
+// Insert (0x2D) also accepts F4 when Kerosene.asi is not installed, so a TKL / 60%
+// board can open the menu on first launch. When Kerosene.asi is present, Insert stays
+// alone so F4 does not collide with Kerosene. An explicit F4 choice still keeps Insert.
+[[nodiscard]] constexpr std::array<int, 2> menu_toggle_keys(int toggle_vk, bool kerosene_coexists) noexcept {
     const int vk = toggle_vk > 0 ? toggle_vk : 0x2D;
+    if (vk == 0x2D) {
+        return kerosene_coexists ? std::array<int, 2>{0x2D, 0x2D} : std::array<int, 2>{0x2D, 0x73};
+    }
     return {vk, vk == 0x73 ? 0x2D : vk};
+}
+
+// One-argument form. Uses the init probe (Insert-only until vise-menu.asi learns
+// that Kerosene.asi is absent).
+[[nodiscard]] inline std::array<int, 2> menu_toggle_keys(int toggle_vk) noexcept {
+    return menu_toggle_keys(toggle_vk, menu_kerosene_coexists());
 }
 
 // Home also jumps to the top of a list, unless it is the toggle key.
@@ -61,14 +130,21 @@ inline constexpr std::array<int, 4> kAllowedToggleKeyVks = {
     return toggle_vk != 0x24;
 }
 
-[[nodiscard]] constexpr std::string_view menu_toggle_key_label(int toggle_vk) noexcept {
+[[nodiscard]] constexpr std::string_view menu_toggle_key_label(int toggle_vk, bool kerosene_coexists) noexcept {
     switch (toggle_vk) {
     case 0x73: return "F4 or Insert";
     case 0x74: return "F5";
+    case 0x77: return "F8";
+    case 0x78: return "F9";
     case 0x24: return "Home";
     case 0x2D:
+    case 0:    return kerosene_coexists ? "Insert" : "Insert or F4";
     default:   return "Insert";
     }
+}
+
+[[nodiscard]] inline std::string_view menu_toggle_key_label(int toggle_vk) noexcept {
+    return menu_toggle_key_label(toggle_vk, menu_kerosene_coexists());
 }
 
 struct QuickHotkeyChoice {
@@ -576,6 +652,38 @@ inline void module_anchor_symbol() noexcept {}
     }
 }
 #endif
+
+} // namespace menu_settings_detail
+
+// One-shot. Only vise-menu.asi may clear the Insert-only default. Test executables
+// that link this header leave that default in place.
+inline void probe_menu_toggle_kerosene_asi() noexcept {
+    if (g_menu_kerosene_probed.load(std::memory_order_acquire)) {
+        return;
+    }
+    bool present = true;
+#ifdef _WIN32
+    try {
+        HMODULE self_mod = nullptr;
+        if (::GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&menu_settings_detail::module_anchor_symbol),
+                &self_mod) != 0 &&
+            self_mod != nullptr) {
+            const auto module_path = menu_settings_detail::query_module_file_path(self_mod);
+            if (module_filename_is_vise_menu_asi(module_path.filename().wstring())) {
+                present = kerosene_asi_beside_module(module_path);
+            }
+        }
+    } catch (...) {
+        present = true;
+    }
+#endif
+    g_menu_kerosene_coexists.store(present ? 1 : 0, std::memory_order_relaxed);
+    g_menu_kerosene_probed.store(true, std::memory_order_release);
+}
+
+namespace menu_settings_detail {
 
 [[nodiscard]] inline bool is_safe_settings_path(const std::filesystem::path& path) noexcept {
     if (path.empty()) {

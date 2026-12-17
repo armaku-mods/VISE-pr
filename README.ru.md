@@ -68,7 +68,7 @@
 
 В [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods) после установки откройте **Mods → VISE**: там загрузчик VISE, плагины и скрипты Luau. Переключатель **Native mods** в лаунчере управляет отдельным загрузчиком `mods/`.
 
-В `Install-VISE.cmd` есть интерактивный выбор трейнера стрелками вверх/вниз (**VISE Menu**, **Kerosene + VISE Menu**, **только Kerosene** с `ACDevkit/Kerosene` или **None**; без вопросов — флаг `--no-trainer`). Скрипт пишет `ViceHook.ini` (`reload_key=145`, Scroll Lock), чтобы Kerosene (`F4`) и меню VISE (`Insert`) не мешали друг другу. Свежий `vise.ini` включает `enable_overlay = true`, `game_tick = frame` и `max_scripts = 32` в секции `[luau]`.
+В `Install-VISE.cmd` есть интерактивный выбор трейнера стрелками вверх/вниз (**VISE Menu**, **Kerosene + VISE Menu**, **только Kerosene** — офлайн из закреплённого `optional/kerosene.zip` внутри архива релиза, без скачивания с GitHub при установке, — или **None**; без вопросов — флаг `--no-trainer`). Скрипт пишет `ViceHook.ini` (`reload_key=145`, Scroll Lock), чтобы Kerosene (`F4`) и меню VISE (`Insert`) не мешали друг другу. Свежий `vise.ini` включает `enable_overlay = true` (оверлей ViceHook и Kerosene рисуется только с этим значением), `game_tick = frame` и `max_scripts = 32` в секции `[luau]`.
 
 **Конфликты загрузчиков.** `xinput1_4.dll` от VISE должен лежать рядом с exe раннера. Чужой `xinput1_4.dll` его подменит. Обычные моды `.asi` кладите в `plugins/` раннера, скрипты `.luau` — в `scripts/`.
 

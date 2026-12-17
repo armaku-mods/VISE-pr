@@ -1002,7 +1002,11 @@ class InstallViseCmdTests(unittest.TestCase):
         out_default = self.run_installer("/install")
         self.assertTrue(self.exists("plugins/vise-menu.asi"))
         self.assertFalse(self.exists("plugins/vise-menu-settings.json"))
-        self.assertIn("Press Insert in-game to open the VISE Trainer Menu", out_default)
+        self.assertIn(
+            "Press Insert or F4 in-game to open the VISE Trainer Menu. TKL/60% keyboards: Settings -> Toggle Key.",
+            out_default,
+        )
+        self.assertNotIn("Current toggle key:", out_default)
         self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
         manifest = json.loads(self.read(".vise-install-manifest.json"))
         self.assertEqual(manifest.get("trainer_menu"), "vise")
@@ -1038,7 +1042,11 @@ class InstallViseCmdTests(unittest.TestCase):
         (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 1")
         self.write("plugins/vise-menu.asi", "older menu 0.5")
         out_upgrade = self.run_installer("/install")
-        self.assertIn("Press F4 in-game to open the VISE Trainer Menu", out_upgrade)
+        self.assertIn(
+            "Press Insert or F4 in-game to open the VISE Trainer Menu. TKL/60% keyboards: Settings -> Toggle Key.",
+            out_upgrade,
+        )
+        self.assertNotIn("Current toggle key:", out_upgrade)
         self.assertTrue(self.exists("plugins/vise-menu-settings.json"))
         settings = json.loads(self.read("plugins/vise-menu-settings.json"))
         self.assertEqual(settings["ui"]["toggle_vk"], 115)
@@ -1053,7 +1061,11 @@ class InstallViseCmdTests(unittest.TestCase):
         self.make_bundle("2")
         (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 2")
         out_v2 = self.run_installer("/install")
-        self.assertIn("Press F5 in-game to open the VISE Trainer Menu", out_v2)
+        self.assertIn(
+            "Press Insert or F4 in-game to open the VISE Trainer Menu. TKL/60% keyboards: Settings -> Toggle Key.",
+            out_v2,
+        )
+        self.assertIn("Current toggle key: F5", out_v2)
         self.assertEqual(self.read("plugins/vise-menu-settings.json"), custom_settings)
         self.assertEqual(self.read("ViceHook.ini"), custom_vh_ini)
 
@@ -1552,6 +1564,143 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(found.returncode, 0, found_out)
         self.assertIn(f"] {only}  [victory-amd.exe | VIctory-Bogdy Launcher (v9)]", found_out)
         self.assertTrue((only / "xinput1_4.dll").is_file())
+
+    def test_preserved_overlay_false_warns_for_kerosene_and_vicehook_plugins(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise bridge")
+        self.write("plugins/Kerosene.asi", "user kerosene")
+        fresh = self.run_installer("/install")
+        self.assertIn("Applied default vise.ini", fresh)
+        self.assertIn("enable_overlay = true", self.read("vise.ini"))
+        self.assertNotIn("hides ViceHook overlay draws", fresh)
+        self.assertNotIn(r"Stale mods\Kerosene.asi", fresh)
+
+        preserved = "[luau]\nenable_overlay = false\n[vise]\nlog_level = debug\nenable_overlay = false\n"
+        self.write("vise.ini", preserved)
+        warned = self.run_installer("/install")
+        self.assertIn("Preserved existing vise.ini", warned)
+        self.assertEqual(self.read("vise.ini"), preserved)
+        self.assertIn(
+            "enable_overlay=false in the preserved vise.ini hides ViceHook overlay draws for Kerosene.asi.",
+            warned,
+        )
+        self.assertIn(
+            "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render.",
+            warned,
+        )
+
+        self.write("vise.ini", "enable_overlay = false\n[vise]\nenable_overlay = true\n")
+        self.assertNotIn("hides ViceHook overlay draws", self.run_installer("/install"))
+        self.write("vise.ini", "[luau]\nenable_overlay = false\n[vise]\nlog_level = info\n")
+        self.assertNotIn("hides ViceHook overlay draws", self.run_installer("/install"))
+        self.write("vise.ini", "[vise]\n# enable_overlay = false\nenable_overlay = true\n")
+        self.assertNotIn("hides ViceHook overlay draws", self.run_installer("/install"))
+
+        disabled = self.runner / "plugins" / ".disabled"
+        disabled.mkdir()
+        (self.runner / "plugins" / "Kerosene.asi").rename(disabled / "Kerosene.asi")
+        (self.bundle / "plugins" / "vise-menu.asi").write_bytes(b"menu mentions ViceHook.dll")
+        self.write("plugins/not_vice.asi", "imports NotViceHook.dll only")
+        self.write("plugins/notes.txt", "ViceHook.dll in a readme")
+        self.write("vise.ini", "[vise]\nenable_overlay = false\n")
+        quiet = self.run_installer("/install")
+        self.assertNotIn("hides ViceHook overlay draws", quiet)
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu mentions ViceHook.dll")
+        self.assertEqual(self.read("plugins/.disabled/Kerosene.asi"), "user kerosene")
+
+        self.write("plugins/custom_hook.asi", "plugin ViceHook.dll tail")
+        other = self.run_installer("/install")
+        self.assertIn(
+            "enable_overlay=false in the preserved vise.ini hides ViceHook overlay draws for custom_hook.asi.",
+            other,
+        )
+        self.assertNotIn("hides ViceHook overlay draws for Kerosene.asi", other)
+        self.assertNotIn("hides ViceHook overlay draws for vise-menu.asi", other)
+        self.assertNotIn("hides ViceHook overlay draws for not_vice.asi", other)
+
+    def test_stale_mods_kerosene_warns_beside_root_vicehook(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise bridge")
+        self.write("mods/Kerosene.asi", "stale kerosene")
+        self.write("mods/ViceHook.dll", "stale mods hook")
+        self.write("bin/ViceHook.dll", "stale bin hook")
+        output = self.run_installer("/install")
+        self.assertEqual(self.read("ViceHook.dll"), "vise bridge")
+        self.assertEqual(self.read("mods/Kerosene.asi"), "stale kerosene")
+        self.assertEqual(self.read("mods/ViceHook.dll"), "stale mods hook")
+        self.assertEqual(self.read("bin/ViceHook.dll"), "stale bin hook")
+        self.assertIn(
+            r"Stale mods\Kerosene.asi sits beside VISE's ViceHook.dll and can bypass plugins\Kerosene.asi.",
+            output,
+        )
+        self.assertIn(
+            r"Stale mods\ViceHook.dll sits beside VISE's ViceHook.dll and can load instead of the VISE bridge.",
+            output,
+        )
+        self.assertIn(
+            r"Stale bin\ViceHook.dll sits beside VISE's ViceHook.dll and can load instead of the VISE bridge.",
+            output,
+        )
+
+        self.run_installer("/uninstall")
+        (self.bundle / "ViceHook.dll").unlink()
+        self.assertFalse(self.exists("ViceHook.dll"))
+        self.assertEqual(self.read("mods/Kerosene.asi"), "stale kerosene")
+        quiet = self.run_installer("/install")
+        self.assertFalse(self.exists("ViceHook.dll"))
+        self.assertEqual(self.read("mods/Kerosene.asi"), "stale kerosene")
+        self.assertEqual(self.read("bin/ViceHook.dll"), "stale bin hook")
+        self.assertNotIn(r"Stale mods\Kerosene.asi", quiet)
+        self.assertNotIn(r"Stale mods\ViceHook.dll", quiet)
+        self.assertNotIn(r"Stale bin\ViceHook.dll", quiet)
+
+    def test_larp_more_better_launcher_redirects_to_bin_and_listed_forks_detect(self) -> None:
+        self.make_bundle("1")
+        root = self.runner
+        (root / "larp.exe").unlink()
+        launcher = root / "larp-launcher.exe"
+        launcher.write_bytes(b"launcher")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "larp.exe").write_bytes(b"runtime")
+        (bin_dir / "larp-znver5.exe").write_bytes(b"znver5")
+        self.runner = launcher
+        output = self.run_installer("/install")
+        self.assertIn("larp-more-better desktop launcher", output)
+        self.assertIn("larp.exe", output)
+        self.assertIn("larp-znver5.exe", output)
+        self.assertTrue((bin_dir / "xinput1_4.dll").is_file())
+        self.assertTrue((bin_dir / "plugins" / "vise-menu.asi").is_file())
+        self.assertFalse((root / "xinput1_4.dll").exists())
+        self.assertIn(
+            "Press Insert or F4 in-game to open the VISE Trainer Menu. TKL/60% keyboards: Settings -> Toggle Key.",
+            output,
+        )
+
+        alone = self.root / "launcher only"
+        alone.mkdir()
+        alone_launcher = alone / "larp-launcher.exe"
+        alone_launcher.write_bytes(b"launcher")
+        self.runner = alone_launcher
+        rejected = self.run_installer("/install", 1)
+        self.assertIn("No runner executable was found", rejected)
+        self.assertFalse((alone / "xinput1_4.dll").exists())
+        self.assertFalse((alone / "bin").exists())
+
+        forks = self.root / "forks"
+        forks.mkdir()
+        names = (
+            "vesper-amd.exe", "Vesper.exe", "aura.exe", "scarlett.exe", "revictory.exe",
+            "gimzzy.exe", "gimmzy.exe", "thanos.exe", "MiniXS.exe", "sousa.exe",
+            "dilih.exe", "jaxe.exe", "LARPSLOP.exe", "vodka-rdna.exe",
+        )
+        for name in names:
+            (forks / name).write_bytes(b"stub")
+        self.runner = forks
+        listed = self.run_installer("/install")
+        for name in names:
+            self.assertIn(name, listed)
+        self.assertTrue((forks / "xinput1_4.dll").is_file())
 
 
 if __name__ == "__main__":

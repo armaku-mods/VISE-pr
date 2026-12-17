@@ -37,6 +37,12 @@ VH_API BOOL getFlowState(VhFlow* out);
 VH_API BOOL setFlowRunning(BOOL run);
 VH_API int getFlowActiveNodes(uint32_t* out, int cap);
 
+/* Premultiplied BGRA (uint32 0xAARRGGBB, row-major). The buffer is copied.
+   Any thread. The id is drawn with drawImage. -1 on reject.
+   setTexturePixels returns FALSE unless the id came from createTextureFromPixels. */
+VH_API int createTextureFromPixels(const uint32_t* bgra, int width, int height);
+VH_API BOOL setTexturePixels(int texture, const uint32_t* bgra, int width, int height);
+
 /* Game-script native call observation (script fiber only). */
 typedef void (*NativeWatcher)(uint64_t id, const uint64_t* args, int argc, const uint64_t* ret);
 VH_API BOOL nativeWatch(uint64_t id, NativeWatcher watcher);
