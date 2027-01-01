@@ -33,6 +33,13 @@ using namespace vise::core;
 
 namespace {
 
+// Built a second time as cnf.exe (CMakeLists.txt).
+#ifdef VISE_TEST_HOST_IS_CNF
+[[maybe_unused]] constexpr bool host_is_cnf = true;
+#else
+[[maybe_unused]] constexpr bool host_is_cnf = false;
+#endif
+
 #define CHECK(expr)                                                                   \
     do {                                                                              \
         if (!(expr)) {                                                                \
@@ -655,17 +662,20 @@ void __stdcall fake_gs_close_update(void*, void* update)
     delete static_cast<FakeGameSaveRuntime::Update*>(update);
 }
 
-std::int32_t __stdcall fake_gs_write_blob(void*, void*, const char* blob, const std::uint8_t*,
-                                          std::size_t)
+std::int32_t __stdcall fake_gs_write_blob(void*, void*, const char* blob, const std::uint8_t* data,
+                                          std::size_t size)
 {
     if (!blob || std::strcmp(blob, "Save Game Data") != 0)
         ++g_fake_gs->write_blob_non_data_calls;
+    if (blob && data)
+        g_fake_gs->stored_blobs[blob].assign(reinterpret_cast<const char*>(data), size);
     return 0;
 }
 
-std::int32_t __stdcall fake_gs_delete_blob(void*, void*, const char*)
+std::int32_t __stdcall fake_gs_delete_blob(void*, void*, const char* blob)
 {
     ++g_fake_gs->delete_blob_calls;
+    g_fake_gs->stored_blobs.erase(blob);
     return 0;
 }
 
@@ -775,6 +785,41 @@ bool test_read_async_ordering_and_empty_noop()
     CHECK(set("mod_a", 1u, "writable-after-abort") == SaveBlobStatus::ok);
     close_c(obj, c3);
     delete static_cast<FakeGameSaveRuntime::Container*>(c3);
+
+    // 4. A save over a slot that holds a blob under a name without a value: the blob is
+    //    gone from it. Deleted, or on cnf.exe, which ends the process at that call,
+    //    replaced by the marker that reads as none.
+    const auto save_and_load = [&](const char* name) {
+        void* c = nullptr;
+        CHECK(create_c(obj, provider, name, &c) == 0 && c != nullptr);
+        void* u = nullptr;
+        CHECK(create_u(obj, c, "Story", &u) == 0 && u != nullptr);
+        CHECK(write_b(obj, u, "Save Game Data", &dummy, 1u) == 0);
+        CHECK(submit_a(obj, u, nullptr) == 0);
+        close_u(obj, u);
+        CHECK(read_a(obj, c, data_names, 1u, nullptr) == 0);
+        close_c(obj, c);
+        delete static_cast<FakeGameSaveRuntime::Container*>(c);
+        return true;
+    };
+    save_blob_state::reset();
+    rt.read_async_hr = 0;
+    rt.stored_blobs = {{"mod_b", "another playthrough's"}};
+    CHECK(get("mod_b").known && !get("mod_b").present);
+    CHECK(save_and_load("SARC0004"));
+    CHECK(rt.delete_blob_calls == (host_is_cnf ? 0 : 1));
+    CHECK(rt.write_blob_non_data_calls == (host_is_cnf ? 1 : 0));
+    CHECK(rt.stored_blobs.count("mod_b") == (host_is_cnf ? 1u : 0u));
+    Got mod_b = get("mod_b");
+    CHECK(mod_b.generation == 1u && mod_b.known && !mod_b.present && mod_b.data.empty());
+
+    //    A value set after that is written and read as on every runner.
+    CHECK(set("mod_b", 1u, "payload-b") == SaveBlobStatus::ok);
+    CHECK(save_and_load("SARC0004"));
+    CHECK(rt.stored_blobs["mod_b"] == "payload-b");
+    mod_b = get("mod_b");
+    CHECK(mod_b.known && mod_b.present && mod_b.data == "payload-b");
+    CHECK(rt.delete_blob_calls == (host_is_cnf ? 0 : 1));
 
     g_fake_gs = nullptr;
     return true;
@@ -887,16 +932,19 @@ bool test_clancy_spin_detour()
     Loaded game{};
     Loaded coroq_simd{};
     Loaded coroq_exe{};
+    Loaded cnf{};
     Loaded unrelated{};
     CHECK(load_as(L"clancy_native.dll", native));
     CHECK(load_as(L"clancy-game.exe", game));
     CHECK(load_as(L"coroq_simd.dll", coroq_simd));
     CHECK(load_as(L"Coroq.exe", coroq_exe));
+    CHECK(load_as(L"cnf.exe", cnf));
     CHECK(load_as(L"notcoroq.dll", unrelated));
     const auto* native_code = reinterpret_cast<const std::uint8_t*>(native.module) + 0x1000u;
     const auto* game_code = reinterpret_cast<const std::uint8_t*>(game.module) + 0x1000u;
     const auto* coroq_simd_code = reinterpret_cast<const std::uint8_t*>(coroq_simd.module) + 0x1000u;
     const auto* coroq_exe_code = reinterpret_cast<const std::uint8_t*>(coroq_exe.module) + 0x1000u;
+    const auto* cnf_code = reinterpret_cast<const std::uint8_t*>(cnf.module) + 0x1000u;
     const auto* unrelated_code = reinterpret_cast<const std::uint8_t*>(unrelated.module) + 0x1000u;
 
     SYSTEM_INFO info{};
@@ -1051,8 +1099,39 @@ bool test_clancy_spin_detour()
     write_movabs(unrelated_code);
     CHECK(rejected());
 
-    write_movabs(reinterpret_cast<const void*>(&test_clancy_spin_detour));
+    // CNF 2.0: an E9 to a jump beside the image, and from there into cnf.exe.
+    DWORD before = 0u;
+    CHECK(VirtualProtect(bytes, 0x1000u, PAGE_EXECUTE_READWRITE, &before) != 0);
+    const auto write_step = [&](std::size_t at, const void* target) {
+        std::memset(bytes + at, 0, 14u);
+        bytes[at] = 0xFFu;
+        bytes[at + 1u] = 0x25u;
+        const auto absolute = reinterpret_cast<std::uint64_t>(target);
+        std::memcpy(bytes + at + 6u, &absolute, sizeof(absolute));
+    };
+    write_step(0x800u, cnf_code);
+    write_e9(bytes + 0x800u);
+    CHECK(accepted());
+    site[10] ^= 1u;
     CHECK(rejected());
+    write_movabs(cnf_code);
+    CHECK(accepted());
+
+    // Into another module, a second step, or no jump at all: not the lock.
+    write_step(0x800u, unrelated_code);
+    write_e9(bytes + 0x800u);
+    CHECK(rejected());
+    write_step(0x900u, cnf_code);
+    write_step(0x800u, bytes + 0x900u);
+    CHECK(rejected());
+    std::memset(bytes + 0x800u, 0xCC, 14u);
+    CHECK(rejected());
+
+    write_movabs(reinterpret_cast<const void*>(&test_clancy_spin_detour));
+    if (host_is_cnf)
+        CHECK(accepted());
+    else
+        CHECK(rejected());
     const auto* kernel = reinterpret_cast<const void*>(
         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcAddress"));
     CHECK(kernel != nullptr);
@@ -1065,7 +1144,7 @@ bool test_clancy_spin_detour()
     CHECK(stock.ok);
     CHECK(stock.rva("lock") == 0x1010u);
 
-    for (Loaded* loaded : {&native, &game, &coroq_simd, &coroq_exe, &unrelated}) {
+    for (Loaded* loaded : {&native, &game, &coroq_simd, &coroq_exe, &cnf, &unrelated}) {
         if (loaded->module != nullptr) {
             FreeLibrary(loaded->module);
             loaded->module = nullptr;

@@ -269,8 +269,8 @@ bool wide_name_starts_with(const wchar_t* have, const wchar_t* prefix) noexcept
     return true;
 }
 
-// The file name of the module that owns `address`, compared to Clancy's and
-// Coroq's spin-fix modules (service DLLs and native host executables).
+// The file name of the module that owns `address`, compared to the modules of
+// Clancy, Coroq and CNF 2.0 that replace the lock (service DLLs and host executables).
 bool clancy_module_owns(const void* address) noexcept
 {
     HMODULE module = nullptr;
@@ -291,6 +291,7 @@ bool clancy_module_owns(const void* address) noexcept
     }
     return wide_name_is(base, L"clancy_native.dll") ||
            wide_name_is(base, L"clancy-game.exe") ||
+           wide_name_is(base, L"cnf.exe") ||
            wide_name_starts_with(base, L"coroq");
 }
 
@@ -412,6 +413,17 @@ bool clancy_spin_detour_matches(const void* entry, std::size_t readable,
     }
     if (!tail)
         return false;
+    // cnf.exe's detour goes through a jump of its own beside the image: one
+    // such step is followed.
+    std::array<std::uint8_t, 14> step{};
+    if (!clancy_module_owns(reinterpret_cast<const void*>(target)) &&
+        memory_allows(reinterpret_cast<const void*>(target), step.size(), true)) {
+        std::memcpy(step.data(), reinterpret_cast<const void*>(target), step.size());
+        std::uintptr_t next = 0u;
+        if (decode_clancy_jump(reinterpret_cast<const std::uint8_t*>(target), step.data(),
+                               step.size(), next, patch, patch_limit))
+            target = next;
+    }
     return memory_allows(reinterpret_cast<const void*>(target), 1u, true) &&
            clancy_module_owns(reinterpret_cast<const void*>(target));
 #endif

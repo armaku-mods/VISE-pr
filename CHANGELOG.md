@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **CNF 2.0 (`cnf.exe`) Phone, HUD & Story Saves (`core/`):** accepts CNF 2.0's detour of `phone.lock` (`+0x4B40`), which goes through a jump beside the image into `cnf.exe`, and writes the deleted-blob marker on `cnf.exe`, whose runtime does not implement the blob delete and ended the game at the next save.
+
 ## [1.2.6] - 2027-01-01
 
 [Full release notes](docs/releases/v1.2.6.md)

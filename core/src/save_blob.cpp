@@ -651,6 +651,17 @@ HR __stdcall write_blob(void* self, void* update, const char* blob,
     return hr;
 }
 
+// For a runner without a blob delete: the marker takes the blob's place.
+HR __stdcall mark_deleted(void* self, void* update, const char* blob)
+{
+    static const auto marker = [] {
+        std::array<std::uint8_t, delete_marker_bytes> bytes{};
+        std::memcpy(bytes.data(), delete_marker_text.data(), delete_marker_text.size());
+        return bytes;
+    }();
+    return g_write_blob(self, update, blob, marker.data(), marker.size());
+}
+
 HR __stdcall submit_async(void* self, void* update, void* block)
 {
     std::string name;
@@ -686,6 +697,18 @@ HR __stdcall submit_async(void* self, void* update, void* block)
     if (hr >= 0 && wrote_story_data)
         g_story_writes.fetch_add(1, std::memory_order_relaxed);
     return hr;
+}
+
+bool host_is_cnf()
+{
+    std::array<wchar_t, 1024> path{};
+    const DWORD wrote = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (wrote == 0u || wrote >= path.size())
+        return false;
+    const std::wstring_view whole(path.data(), wrote);
+    const std::wstring_view name = whole.substr(whole.find_last_of(L'\\') + 1u);
+    return CompareStringOrdinal(name.data(), static_cast<int>(name.size()), L"cnf.exe", 7, TRUE) ==
+           CSTR_EQUAL;
 }
 
 // The table is the runtime's and stays for the process's life; the slots are
@@ -846,7 +869,11 @@ const char* wrap_game_save_vtable(QueryApiImplFn query, SaveBlobLog log) noexcep
 
     g_object = call.object;
     g_write_blob = reinterpret_cast<WriteBlobFn>(slots_snapshot[slot_write_blob]);
-    g_delete_blob = reinterpret_cast<DeleteBlobFn>(slots_snapshot[slot_delete_blob]);
+    // cnf.exe does not implement this slot, which the title never calls, and
+    // ends the process at a call.
+    g_delete_blob = host_is_cnf()
+                        ? &mark_deleted
+                        : reinterpret_cast<DeleteBlobFn>(slots_snapshot[slot_delete_blob]);
     // Originals are set before each slot swaps, as the detours call them.
     g_close_provider = reinterpret_cast<CloseProviderFn>(slots_snapshot[slot_close_provider]);
     g_create_container = reinterpret_cast<CreateContainerFn>(slots_snapshot[slot_create_container]);
@@ -979,18 +1006,6 @@ HR __stdcall write_blob(void*, void* update, const char* blob, const std::uint8_
 {
     return runner_function<tf_write_blob, HR(__stdcall*)(void*, const char*, const std::uint8_t*,
                                                          std::size_t)>()(update, blob, data, size);
-}
-
-// The title never deletes a blob, so there is no function of the runner's for
-// it. The marker takes the blob's place.
-HR __stdcall delete_blob(void* self, void* update, const char* blob)
-{
-    static const auto marker = [] {
-        std::array<std::uint8_t, delete_marker_bytes> bytes{};
-        std::memcpy(bytes.data(), delete_marker_text.data(), delete_marker_text.size());
-        return bytes;
-    }();
-    return write_blob(self, update, blob, marker.data(), marker.size());
 }
 
 HR __stdcall submit_async(void*, void* update, void* block)
@@ -1347,7 +1362,8 @@ DWORD WINAPI title_functions_thread(void*)
     g_create_update = &to_runner::create_update;
     g_close_update = &to_runner::close_update;
     g_write_blob = &to_runner::write_blob;
-    g_delete_blob = &to_runner::delete_blob;
+    // The title never deletes a blob, so the runner has no function for it.
+    g_delete_blob = &mark_deleted;
     g_submit_async = &to_runner::submit_async;
     if (const char* refused = redirect_jumps(image_base, rvas, jumps)) {
         logf(true, "save blob: not installed over the runner's save functions: %s", refused);

@@ -359,6 +359,16 @@ constexpr auto early_hook_fixture_path = u8R"vise($<TARGET_FILE:vise_early_hook_
     set_tests_properties(vise.offline.core.save_blob PROPERTIES TIMEOUT 15)
 
     if(WIN32)
+        # The same tests in a process named cnf.exe, whose runtime has no blob delete.
+        add_executable(vise_save_blob_cnf_tests save_blob_tests.cpp)
+        target_link_libraries(vise_save_blob_cnf_tests PRIVATE vise::offline_core)
+        target_compile_definitions(vise_save_blob_cnf_tests PRIVATE VISE_TEST_HOST_IS_CNF=1)
+        vise_offline_warnings(vise_save_blob_cnf_tests)
+        set_target_properties(vise_save_blob_cnf_tests PROPERTIES
+            OUTPUT_NAME "cnf"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cnf-host")
+        add_test(NAME vise.offline.core.save_blob_cnf COMMAND vise_save_blob_cnf_tests)
+        set_tests_properties(vise.offline.core.save_blob_cnf PROPERTIES TIMEOUT 15)
         foreach(runner IN ITEMS cointosser larpsandwich lmb091 patched_wrapper_blocks_query native_exe)
             add_test(NAME vise.offline.core.save_blob_title_functions.${runner}
                      COMMAND vise_save_blob_title_functions_tests ${runner})
